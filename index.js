@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.4.0';
+const GATEWAY_VERSION = '2.4.1';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -187,6 +187,11 @@ const ASSISTANT_STOP_WORDS = new Set([
   'hours', 'time', 'rate', 'rates', 'price', 'cost', 'charges', 'fees', 'list', 'for', 'the', 'what',
   'is', 'are', 'show', 'me', 'my', 'check', 'get', 'tell', 'give', 'of', 'to', 'has', 'have', 'all',
   'kku', 'ukku', 'ku', 'oda', 'la', 'kitta', 'ya', 'ah', 'va', 'nu', 'pls', 'please', 'hey', 'google',
+  'da', 'bro', 'machan', 'boss', 'tailor', 'tailors', 'digital', 'kadai', 'stage', 'stages', 'entha',
+  'enatha', 'vanthuruku', 'vanthiruku', 'vandhiruku', 'vandhuruku', 'vanthuchu', 'puthu', 'latest',
+  'recent', 'ethana', 'ethanai', 'evlo', 'eppo', 'eppa', 'mudinchutha', 'mudinjutha', 'mudinjiducha',
+  'aaguthu', 'aagiducha', 'nilamai', 'intha', 'indha', 'antha', 'andha', 'cutting', 'stitching',
+  'ironing', 'trial', 'aari', 'maggam', 'printing', 'designing', 'lamination', 'binding', 'draft',
   'own', 'it', 'app', 'customer', 'help', 'hi', 'hello', 'vanakkam', 'sir', 'mam', 'madam', 'anna', 'akka',
 ]);
 
@@ -587,7 +592,9 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
 
   // Intent keyword detectors
   const hasBalanceWord = /\b(balance|due|paakki|paaki|baaki|baki|pending\s+amount|tharanum|amount\s+due|payment\s+due)\b|பாக்கி|நிலுவை|பேலன்ஸ்|தரணும்|கொடுக்கணும்/i.test(low);
-  const hasOrderWord = /\b(orders?|status|ready|deliver(?:y|ies)|stitching|enna\s+order|irukku|iruka|irukka)\b|ஆர்டர்|நிலை|ரெடி|டெலிவரி/i.test(low);
+  const hasStageWord = /\b(stage|stages|entha\s+stage|enna\s+stage|nilamai|cutting|stitching|aari|maggam|trial|ironing|printing|designing|lamination|mudinchutha|mudinjutha|mudinjiducha|eppo\s+ready)\b|ஸ்டேஜ்|நிலைய|கட்டிங்|தையல்|தைக்க|முடிஞ்சுதா|எப்ப\s*ரெடி/i.test(low);
+  const hasNewOrdersWord = /\b(new\s+orders?|puthu\s+orders?|latest\s+orders?|recent\s+orders?|vanthuruku|vanthiruku|vandhiruku|vandhuruku|vanthuchu|intha\s+order|indha\s+order)\b|புதிய\s*ஆர்டர்|புது\s*ஆர்டர்|வந்திருக்கு|வந்துருக்கு/i.test(low);
+  const hasOrderWord = /\b(orders?|status|ready|deliver(?:y|ies)|stitching|cutting|trial|ironing|printing|designing|enna\s+order|irukku|iruka|irukka)\b|ஆர்டர்|நிலை|ரெடி|டெலிவரி/i.test(low) || hasStageWord || hasNewOrdersWord;
   const hasSummaryScope = /\b(today|innikki|inaikku|sales?|revenue|income|expenses?|selavu|tomorrow|naalaikku|naalai|overdue|late|summary|report|cash|upi|total|overall|all)\b|இன்றைய|இன்னைக்கு|விற்பனை|செலவு|நாளைக்கு|நாளை|ஓவர்டியூ|ரிப்போர்ட்|மொத்தம்/i.test(low);
   const hasPendingOrdersWord = /\bpending\s+orders?\b/i.test(low);
   const hasShopInfoWord = /\b(open|close|timing|timings|hours|rates?|price|cost|charges?|fees?)\b|நேரம்|திறந்த|கடை|விலை|ரேட்|கட்டணம்/i.test(low);
@@ -706,7 +713,7 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
     }
   }
 
-  // 5. Customer Orders
+  // 5. Customer Orders, New/Recent Orders & Stage Summary
   if (hasOrderWord || matchedCust) {
     if (matchedCust) {
       const custOrders = orders.filter(o =>
@@ -750,6 +757,100 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         spokenText: stripForTts(spoken),
       });
     }
+
+    // No specific customer matched: check stage filter, new/recent orders, or general stage summary
+    const activeOrders = orders.filter(o => {
+      const st = String(o?.status || '').toLowerCase();
+      return !st.includes('deliver') && !st.includes('cancel') && !st.includes('complete');
+    });
+    const stageMatch = low.match(/\b(cutting|stitching|aari|maggam|trial|ironing|ready|pending|printing|designing|lamination|binding)\b|கட்டிங்|தையல்|தைக்க|ரெடி|பெண்டிங்/i);
+    const stageNormMap = {
+      'கட்டிங்': 'cutting', 'தையல்': 'stitching', 'தைக்க': 'stitching',
+      'ரெடி': 'ready', 'பெண்டிங்': 'pending',
+    };
+    const requestedStage = stageMatch ? (stageNormMap[stageMatch[0]] || stageMatch[0].toLowerCase()) : '';
+
+    if (requestedStage) {
+      const stageOrders = activeOrders.filter(o => String(o?.status || '').toLowerCase().includes(requestedStage));
+      const sample = stageOrders.slice(0, MAX_ASSISTANT_ORDERS).map(o => `${String(o?.name || 'Customer').slice(0, 24)} ${String(o?.garment || 'Order').slice(0, 28)}`).join(', ');
+      let spoken = '';
+      if (!stageOrders.length) {
+        spoken = lang === 'ta'
+          ? `${requestedStage} நிலையில் தற்போது ஆர்டர் இல்லை.`
+          : lang === 'tanglish'
+            ? `${requestedStage} stage la ippa order ethuvum illai.`
+            : `There are no orders in ${requestedStage} stage right now.`;
+      } else if (lang === 'ta') {
+        spoken = `${requestedStage} நிலையில் ${stageOrders.length} ஆர்டர் உள்ளது: ${sample}.`;
+      } else if (lang === 'tanglish') {
+        spoken = `${requestedStage} stage la ${stageOrders.length} orders irukku: ${sample}.`;
+      } else {
+        spoken = `There are ${stageOrders.length} orders in ${requestedStage} stage: ${sample}.`;
+      }
+      return baseResp({
+        intent: 'stage_orders',
+        summary,
+        orders: stageOrders.slice(0, MAX_ASSISTANT_ORDERS),
+        deepLink: 'ownit://action/calendar',
+        spokenText: stripForTts(spoken),
+      });
+    }
+
+    if (hasNewOrdersWord || hasStageWord) {
+      if (!activeOrders.length) {
+        const emptyMsg = lang === 'ta'
+          ? 'தற்போது புதிய அல்லது நிலுவை ஆர்டர்கள் இல்லை.'
+          : lang === 'tanglish'
+            ? 'Ippa pudhu illa pending orders ethuvum illai.'
+            : 'There are no new or active orders right now.';
+        return baseResp({
+          intent: hasNewOrdersWord ? 'new_orders' : 'stage_orders',
+          summary,
+          orders: [],
+          deepLink: 'ownit://action/calendar',
+          spokenText: stripForTts(emptyMsg),
+        });
+      }
+      if (hasStageWord) {
+        const byStage = {};
+        for (const o of activeOrders) {
+          const st = String(o?.status || 'Pending').trim().slice(0, 24) || 'Pending';
+          byStage[st] = (byStage[st] || 0) + 1;
+        }
+        const stageSummary = Object.entries(byStage).map(([k, v]) => `${k} ${v}`).join(', ');
+        const spoken = lang === 'ta'
+          ? `மொத்தம் ${activeOrders.length} ஆர்டர்கள் உள்ளன: ${stageSummary}.`
+          : lang === 'tanglish'
+            ? `Total ${activeOrders.length} active orders irukku: ${stageSummary}.`
+            : `You have ${activeOrders.length} active orders: ${stageSummary}.`;
+        return baseResp({
+          intent: 'stage_orders',
+          summary,
+          orders: activeOrders.slice(0, MAX_ASSISTANT_ORDERS),
+          deepLink: 'ownit://action/calendar',
+          spokenText: stripForTts(spoken),
+        });
+      }
+      const listText = activeOrders.slice(0, MAX_ASSISTANT_ORDERS).map(o => {
+        const cn = String(o?.name || 'Customer').trim().slice(0, 24);
+        const g = String(o?.garment || 'Order').trim().slice(0, 28);
+        const st = String(o?.status || 'Pending').trim().slice(0, 20);
+        return `${cn} ${g} (${st})`;
+      }).join('. ');
+      const spoken = lang === 'ta'
+        ? `${activeOrders.length} புதிய அல்லது நிலுவை ஆர்டர்கள் உள்ளன: ${listText}.`
+        : lang === 'tanglish'
+          ? `${activeOrders.length} pudhu illa active orders irukku: ${listText}.`
+          : `You have ${activeOrders.length} active orders: ${listText}.`;
+      return baseResp({
+        intent: 'new_orders',
+        summary,
+        orders: activeOrders.slice(0, MAX_ASSISTANT_ORDERS),
+        deepLink: 'ownit://action/calendar',
+        spokenText: stripForTts(spoken),
+      });
+    }
+
     const notFound = lang === 'ta'
       ? 'அந்த வாடிக்கையாளர் ஆர்டர் கிடைக்கவில்லை. முழு பெயர் அல்லது போன் எண்ணை சொல்லவும்.'
       : lang === 'tanglish'
