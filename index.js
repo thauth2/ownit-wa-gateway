@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.1.0';
+const GATEWAY_VERSION = '2.2.0';
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -41,6 +41,10 @@ const MAX_IMPORT_UNCOMPRESSED_BYTES = 20 * 1024 * 1024; // 20 MB anti-gzip-bomb 
 const MAX_IMPORT_FILES = 12000;
 const MAX_VAULT_FILES = 12000;
 const MAX_VAULT_RAW_BYTES = 15 * 1024 * 1024;
+const MESSAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PERIODIC_MAINTENANCE_MS = 6 * 60 * 60 * 1000;
+const VAULT_SYNC_EVERY_N_SENDS = 15;
+const VERSION_FETCH_TIMEOUT_MS = 8000;
 const MAX_QUEUE_DEPTH = 40;
 const SEND_TIMEOUT_MS = 45000;
 const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
@@ -385,11 +389,12 @@ export function createGatewayApp(opts = {}) {
     }
   }
 
-  async function backupShopToCloud(shopId) {
+  async function backupShopToCloud(shopId, attempt = 0) {
     if (!cloudVault.enabled || !validShop(shopId)) return false;
     clearVaultTimer(shopId);
     const existing = cloudVault.inFlight.get(shopId);
     if (existing) return existing;
+    let shouldRetry = false;
     const run = (async () => {
       try {
         const filesObj = await packShopSessionFiles(shopId);
@@ -423,13 +428,71 @@ export function createGatewayApp(opts = {}) {
       } catch (err) {
         cloudVault.lastError = err?.message || String(err);
         console.error(`[cloud-vault] backup failed for ${shopId}:`, cloudVault.lastError);
+        if (attempt < 1) shouldRetry = true;
         return false;
       } finally {
         cloudVault.inFlight.delete(shopId);
       }
     })();
     cloudVault.inFlight.set(shopId, run);
-    return run;
+    const ok = await run;
+    if (!ok && shouldRetry) {
+      const retryDelay = Math.min(15000, Math.max(50, backupDebounceMs));
+      const t = setTimeout(() => {
+        cloudVault.timers.delete(shopId);
+        backupShopToCloud(shopId, attempt + 1).catch(() => {});
+      }, retryDelay);
+      t.unref?.();
+      cloudVault.timers.set(shopId, t);
+    }
+    return ok;
+  }
+
+  async function pruneStaleMessageCache(maxAgeMs = MESSAGE_CACHE_TTL_MS) {
+    let removed = 0;
+    const cutoff = Date.now() - Math.max(0, Number(maxAgeMs) || 0);
+    let shopDirs;
+    try {
+      shopDirs = await fs.promises.readdir(SESSIONS_DIR);
+    } catch {
+      return 0;
+    }
+    for (const id of shopDirs) {
+      if (!validShop(id)) continue;
+      const dir = path.join(SESSIONS_DIR, id);
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (!name.startsWith('message-') || !VALID_SESSION_FILE_RE.test(name)) continue;
+        const full = path.resolve(dir, name);
+        if (path.dirname(full) !== path.resolve(dir)) continue;
+        try {
+          const st = await fs.promises.stat(full);
+          if (st.isFile() && st.mtimeMs <= cutoff) {
+            await fs.promises.unlink(full);
+            removed++;
+          }
+        } catch {}
+      }
+    }
+    if (removed > 0) console.log(`[maintenance] pruned ${removed} stale message-* cache files`);
+    return removed;
+  }
+
+  async function backupAllConnectedShops() {
+    if (!cloudVault.enabled) return 0;
+    let count = 0;
+    for (const [id, s] of sessions.entries()) {
+      if (s && s.status === 'connected') {
+        const ok = await backupShopToCloud(id).catch(() => false);
+        if (ok) count++;
+      }
+    }
+    return count;
   }
 
   function scheduleCloudBackup(shopId) {
@@ -599,7 +662,7 @@ export function createGatewayApp(opts = {}) {
         const { state, saveCreds } = await authStateFactory(dir);
         let version = s._lastWaVersion || undefined;
         try {
-          const res = await versionFetcher();
+          const res = await withTimeout(Promise.resolve().then(() => versionFetcher()), VERSION_FETCH_TIMEOUT_MS, 'WA version lookup timeout');
           if (res && res.version) {
             version = res.version;
             s._lastWaVersion = version;
@@ -695,7 +758,7 @@ export function createGatewayApp(opts = {}) {
   }
 
   // messages ah queue-la podrom: 1.5–4s gap (ban risk kammi), bounded depth & timeout protected
-  function enqueue(s, job) {
+  function enqueue(s, job, shopId = '') {
     if ((s.queueDepth || 0) >= maxQueueDepth) {
       const e = new Error('WhatsApp send queue is busy. Please retry shortly.');
       e.status = 429;
@@ -718,6 +781,9 @@ export function createGatewayApp(opts = {}) {
         s.sentCount = (s.sentCount || 0) + 1;
         s.lastSentAt = Date.now();
         s.lastError = null;
+        if (shopId && s.sentCount % VAULT_SYNC_EVERY_N_SENDS === 0) {
+          scheduleCloudBackup(shopId);
+        }
         return val;
       },
       err => {
@@ -914,7 +980,7 @@ export function createGatewayApp(opts = {}) {
       const idemKey = req.get('x-idempotency-key') || idempotencyKey || '';
       const result = await runIdempotent(req.params.shopId, 'send', idemKey, async () => {
         const targetJid = await resolveTargetJid(s, phone);
-        const r = await enqueue(s, () => s.sock.sendMessage(targetJid, { text: String(text) }));
+        const r = await enqueue(s, () => s.sock.sendMessage(targetJid, { text: String(text) }), req.params.shopId);
         return { ok: true, id: r?.key?.id || null, to: targetJid };
       });
       res.json(result);
@@ -952,7 +1018,7 @@ export function createGatewayApp(opts = {}) {
         const content = cleanMime.startsWith('image/')
           ? { image: buf, caption: cleanCap }
           : { document: buf, mimetype: cleanMime, fileName: cleanName, caption: cleanCap };
-        const r = await enqueue(s, () => s.sock.sendMessage(targetJid, content));
+        const r = await enqueue(s, () => s.sock.sendMessage(targetJid, content), req.params.shopId);
         return { ok: true, id: r?.key?.id || null, to: targetJid };
       });
       res.json(result);
@@ -994,7 +1060,7 @@ export function createGatewayApp(opts = {}) {
     const s = await ensureConnected(shopId);
     return runIdempotent(shopId, 'send', sendOpts.idempotencyKey || '', async () => {
       const targetJid = await resolveTargetJid(s, phone);
-      const r = await enqueue(s, () => s.sock.sendMessage(targetJid, { text }));
+      const r = await enqueue(s, () => s.sock.sendMessage(targetJid, { text }), shopId);
       return { ok: true, id: r?.key?.id || null, to: targetJid };
     });
   }
@@ -1174,6 +1240,8 @@ export function createGatewayApp(opts = {}) {
     restoreSavedSessions,
     restoreCloudSessions,
     backupShopToCloud,
+    backupAllConnectedShops,
+    pruneStaleMessageCache,
     deleteCloudBackup,
     shutdownSessions,
   };
@@ -1184,6 +1252,7 @@ if (isMain) {
   const PORT = process.env.PORT || 3000;
   const gw = createGatewayApp();
   let watchdogTimer = null;
+  let maintenanceTimer = null;
   const server = gw.app.listen(PORT, '0.0.0.0', () => {
     console.log('WA gateway on :' + PORT);
     (async () => {
@@ -1192,14 +1261,21 @@ if (isMain) {
       } catch (e) {
         console.error('[cloud-vault] startup restore error:', e?.message || e);
       }
+      gw.pruneStaleMessageCache().catch(() => {});
       gw.restoreSavedSessions();
       watchdogTimer = setInterval(() => gw.runWatchdogTick(), 30000);
+      maintenanceTimer = setInterval(() => {
+        gw.pruneStaleMessageCache().catch(() => {});
+        gw.backupAllConnectedShops().catch(() => {});
+      }, PERIODIC_MAINTENANCE_MS);
+      maintenanceTimer.unref?.();
     })();
   });
 
   async function shutdown(signal) {
     console.log(`Shutting down on ${signal}...`);
     if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+    if (maintenanceTimer) { clearInterval(maintenanceTimer); maintenanceTimer = null; }
     await gw.shutdownSessions();
     server.close(() => process.exit(0));
     server.closeIdleConnections?.();
