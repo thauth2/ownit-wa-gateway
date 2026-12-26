@@ -33,7 +33,10 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.3.0';
+const GATEWAY_VERSION = '2.4.0';
+const MAX_ASSISTANT_QUERY_LEN = 300;
+const MAX_ASSISTANT_ORDERS = 5;
+const MAX_BOT_CUSTOMERS = 500;
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -171,6 +174,601 @@ export function buildBotAutoReply(rawText, senderPhone, cfg = {}, data = {}) {
   }
 
   return null;
+}
+
+// ---------- Voice / Google Assistant Helpers (pure, zero PII) ----------
+const ASSISTANT_STOP_WORDS = new Set([
+  'order', 'orders', 'status', 'ready', 'delivery', 'deliveries', 'pending', 'bill', 'billing',
+  'balance', 'due', 'amount', 'total', 'paid', 'payment', 'paakki', 'paaki', 'baaki', 'baki',
+  'evvalavu', 'evalavu', 'enna', 'ellam', 'irukku', 'iruka', 'irukka', 'tharanum', 'podu', 'pods',
+  'new', 'create', 'make', 'add', 'walkin', 'walk', 'in', 'today', 'innikki', 'inaikku', 'tomorrow',
+  'naalaikku', 'naalai', 'nale', 'sales', 'sale', 'revenue', 'income', 'expense', 'expenses', 'selavu',
+  'overdue', 'late', 'summary', 'report', 'cash', 'upi', 'shop', 'open', 'close', 'timing', 'timings',
+  'hours', 'time', 'rate', 'rates', 'price', 'cost', 'charges', 'fees', 'list', 'for', 'the', 'what',
+  'is', 'are', 'show', 'me', 'my', 'check', 'get', 'tell', 'give', 'of', 'to', 'has', 'have', 'all',
+  'kku', 'ukku', 'ku', 'oda', 'la', 'kitta', 'ya', 'ah', 'va', 'nu', 'pls', 'please', 'hey', 'google',
+  'own', 'it', 'app', 'customer', 'help', 'hi', 'hello', 'vanakkam', 'sir', 'mam', 'madam', 'anna', 'akka',
+]);
+
+const TAMIL_VOWELS = {
+  'அ': 'a', 'ஆ': 'aa', 'இ': 'i', 'ஈ': 'ee', 'உ': 'u', 'ஊ': 'oo',
+  'எ': 'e', 'ஏ': 'ee', 'ஐ': 'ai', 'ஒ': 'o', 'ஓ': 'oo', 'ஔ': 'au',
+};
+const TAMIL_MATRAS = {
+  'ா': 'aa', 'ி': 'i', 'ீ': 'ee', 'ு': 'u', 'ூ': 'oo',
+  'ெ': 'e', 'ே': 'ee', 'ை': 'ai', 'ொ': 'o', 'ோ': 'oo', 'ௌ': 'au', '்': '',
+};
+const TAMIL_CONS = {
+  'க': 'k', 'ங': 'ng', 'ச': 's', 'ஞ': 'nj', 'ட': 't', 'ண': 'n',
+  'த': 'th', 'ந': 'n', 'ப': 'p', 'ம': 'm', 'ய': 'y', 'ர': 'r',
+  'ல': 'l', 'வ': 'v', 'ழ': 'zh', 'ள': 'l', 'ற': 'r', 'ன': 'n',
+  'ஜ': 'j', 'ஷ': 'sh', 'ஸ': 's', 'ஹ': 'h',
+};
+
+function transliterateTamil(input) {
+  const s = String(input || '');
+  if (!/[\u0B80-\u0BFF]/.test(s)) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (ch === 'க' && next === '்' && s[i + 2] === 'ஷ') {
+      out += 'ksh';
+      i += 2;
+      if (s[i + 1] && TAMIL_MATRAS[s[i + 1]] !== undefined) {
+        out += TAMIL_MATRAS[s[i + 1]];
+        i++;
+      } else {
+        out += 'a';
+      }
+      continue;
+    }
+    if (TAMIL_VOWELS[ch] !== undefined) {
+      out += TAMIL_VOWELS[ch];
+    } else if (TAMIL_CONS[ch] !== undefined) {
+      out += TAMIL_CONS[ch];
+      if (next && TAMIL_MATRAS[next] !== undefined) {
+        out += TAMIL_MATRAS[next];
+        i++;
+      } else {
+        out += 'a';
+      }
+    } else if (TAMIL_MATRAS[ch] !== undefined) {
+      out += TAMIL_MATRAS[ch];
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function normName(s) {
+  return transliterateTamil(String(s || '').toLowerCase())
+    .replace(/['’]s\b/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/th/g, 't')
+    .replace(/sh/g, 's')
+    .replace(/ph/g, 'f')
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripTanglishSuffix(tok) {
+  let w = String(tok || '').trim().toLowerCase();
+  if (!w) return '';
+  // Remove Tamil case suffixes first
+  w = w.replace(/(உக்கு|க்கு|உடைய|ஓட|இல்)$/u, '');
+  // Remove English possessive
+  w = w.replace(/['’]s$/i, '');
+  // Remove hyphenated Tanglish suffixes
+  w = w.replace(/-(kku|ukku|ku|oda|kitta|la)$/i, '');
+  // Remove attached Tanglish suffixes carefully (preserve short stems >= 3 chars)
+  const suffixes = ['ukku', 'kitta', 'kku', 'oda', 'ku', 'la'];
+  for (const suf of suffixes) {
+    if (w.endsWith(suf) && w.length - suf.length >= 3) {
+      // Avoid stripping trailing 'la' from very common 4-letter names unless hyphenated
+      if (suf === 'la' && w.length <= 4) continue;
+      w = w.slice(0, -suf.length);
+      break;
+    }
+  }
+  return w.trim();
+}
+
+function consonantSkeleton(s) {
+  return normName(s).replace(/[aeiou\s]/g, '');
+}
+
+function levenshtein(a, b) {
+  const s = String(a || '');
+  const t = String(b || '');
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  const prev = new Array(t.length + 1);
+  const curr = new Array(t.length + 1);
+  for (let j = 0; j <= t.length; j++) prev[j] = j;
+  for (let i = 1; i <= s.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= t.length; j++) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= t.length; j++) prev[j] = curr[j];
+  }
+  return prev[t.length];
+}
+
+function detectAssistantLang(text, requestedLang) {
+  const req = String(requestedLang || '').trim().toLowerCase();
+  if (req === 'ta' || req === 'en' || req === 'tanglish') return req;
+  if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
+  if (/\b(kku|ukku|enna|ellam|irukku|iruka|evvalavu|evalavu|innikki|inaikku|paakki|paaki|baaki|baki|podu|selavu|naalaikku|naalai|vanakkam|tharanum|vilai|kadai)\b/i.test(text)) {
+    return 'tanglish';
+  }
+  return 'en';
+}
+
+function stripForTts(s) {
+  return String(s || '')
+    .replace(/[*_`~#]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, '')
+    .replace(/[•·]+/g, ', ')
+    .replace(/\s*\n+\s*/g, '. ')
+    .replace(/\.\s*\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function fmtAmt(val, lang) {
+  const n = Math.round(Number(val) || 0);
+  if (lang === 'ta') return `${n} ரூபாய்`;
+  return `${n} rupees`;
+}
+
+function safeMoney(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.round(n * 100) / 100);
+}
+
+function safeCount(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.round(n));
+}
+
+function extractCustomerQueryCandidates(rawQuery) {
+  const cleaned = String(rawQuery || '')
+    .replace(/[?!.,;:()"]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const rawTokens = cleaned.split(' ').filter(Boolean);
+  const candidates = [];
+  const seen = new Set();
+  const push = (val) => {
+    const k = String(val || '').trim();
+    if (!k || k.length < 2) return;
+    if (!seen.has(k.toLowerCase())) {
+      seen.add(k.toLowerCase());
+      candidates.push(k);
+    }
+  };
+
+  const keptTokens = [];
+  for (const tok of rawTokens) {
+    const low = tok.toLowerCase();
+    const stripped = stripTanglishSuffix(tok);
+    const lowTrans = normName(stripped);
+    if (ASSISTANT_STOP_WORDS.has(low) || ASSISTANT_STOP_WORDS.has(stripped) || ASSISTANT_STOP_WORDS.has(lowTrans)) continue;
+    // Skip Tamil intent words
+    if (/^(ஆர்டர்|நிலை|ரெடி|டெலிவரி|பாக்கி|நிலுவை|பேலன்ஸ்|விற்பனை|இன்றைய|இன்னைக்கு|நாளைக்கு|நாளை|செலவு|பில்|பில்லிங்|போடு|புதிய|புது|என்ன|எவ்வளவு|எல்லாம்|இருக்கு|கடை|நேரம்|விலை|ரேட்|தரணும்|கொடுக்கணும்|ஓவர்டியூ|ரிப்போர்ட்|வணக்கம்)$/u.test(stripped || tok)) {
+      continue;
+    }
+    if (/^\d{1,5}$/.test(tok)) continue; // likely an amount like 350, not a customer name
+    keptTokens.push(stripped || tok);
+    push(tok);
+    push(stripped);
+  }
+  if (keptTokens.length >= 2) {
+    push(keptTokens.join(' '));
+    push(keptTokens.slice(0, 2).join(' '));
+  }
+  return { candidates, keptTokens };
+}
+
+function buildCustomerDirectory(shopData = {}) {
+  const byKey = new Map();
+  const customers = Array.isArray(shopData.customers) ? shopData.customers : [];
+  const orders = Array.isArray(shopData.orders) ? shopData.orders : [];
+
+  for (const c of customers) {
+    const name = String(c?.name || '').trim().slice(0, 60);
+    const phone = String(c?.phone || c?.phone10 || '').replace(/\D/g, '').slice(-10);
+    if (!name && !phone) continue;
+    const key = phone || `n:${normName(name)}`;
+    byKey.set(key, {
+      name: name || phone,
+      phone,
+      balance: safeMoney(c?.balance),
+      activeOrders: safeCount(c?.activeOrders),
+    });
+  }
+
+  for (const o of orders) {
+    const name = String(o?.name || '').trim().slice(0, 60);
+    const phone = String(o?.phone10 || o?.phone || '').replace(/\D/g, '').slice(-10);
+    if (!name && !phone) continue;
+    const key = phone || `n:${normName(name)}`;
+    const existing = byKey.get(key);
+    const oBal = safeMoney(o?.balance);
+    if (existing) {
+      if (!existing.name || existing.name === existing.phone) {
+        if (name) existing.name = name;
+      }
+      if (oBal > existing.balance && existing.activeOrders === 0) {
+        existing.balance = Math.max(existing.balance, oBal);
+      }
+    } else {
+      byKey.set(key, {
+        name: name || phone,
+        phone,
+        balance: oBal,
+        activeOrders: 0,
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+function matchCustomer(rawQuery, directory) {
+  if (!directory.length) return null;
+  const phoneDigits = String(rawQuery || '').replace(/\D/g, '');
+  if (phoneDigits.length >= 10) {
+    const ph10 = phoneDigits.slice(-10);
+    const phHit = directory.find(c => c.phone && c.phone === ph10);
+    if (phHit) return phHit;
+  }
+
+  const { candidates } = extractCustomerQueryCandidates(rawQuery);
+  if (!candidates.length) return null;
+
+  let best = null;
+  let bestScore = 0;
+
+  for (const cust of directory) {
+    const cn = normName(cust.name);
+    if (!cn) continue;
+    const cFirst = cn.split(' ')[0];
+    const cSkel = consonantSkeleton(cn);
+
+    for (const cand of candidates) {
+      const qn = normName(cand);
+      if (!qn || qn.length < 2) continue;
+      let score = 0;
+
+      if (qn === cn) score = 100;
+      else if (qn === cFirst && qn.length >= 3) score = 95;
+      else if (cn.startsWith(qn) && qn.length >= 3) score = 88;
+      else if (cFirst.startsWith(qn) && qn.length >= 3) score = 85;
+      else if (qn.startsWith(cFirst) && cFirst.length >= 3) score = 84;
+      else if (cn.includes(qn) && qn.length >= 4) score = 78;
+      else if (qn.includes(cFirst) && cFirst.length >= 4) score = 76;
+      else {
+        const dist = levenshtein(qn, cFirst);
+        const maxLen = Math.max(qn.length, cFirst.length);
+        if (maxLen >= 4 && dist <= 1) score = 74;
+        else if (maxLen >= 6 && dist <= 2) score = 68;
+        else {
+          const qSkel = consonantSkeleton(qn);
+          if (qSkel.length >= 3 && cSkel.length >= 3) {
+            if (qSkel === cSkel) score = 80;
+            else if (Math.abs(qSkel.length - cSkel.length) <= 1 && levenshtein(qSkel, cSkel) <= 1) score = 70;
+          }
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = cust;
+      }
+    }
+  }
+  return bestScore >= 68 ? best : null;
+}
+
+function getSummarySnapshot(shopData = {}) {
+  const s = shopData.summary && typeof shopData.summary === 'object' ? shopData.summary : null;
+  if (s) {
+    return {
+      todaySales: safeMoney(s.todaySales),
+      todayExp: safeMoney(s.todayExp),
+      todayCash: safeMoney(s.todayCash),
+      todayUpi: safeMoney(s.todayUpi),
+      pendingTotal: safeMoney(s.pendingTotal),
+      pendingCount: safeCount(s.pendingCount),
+      tomorrowCount: safeCount(s.tomorrowCount),
+      overdueCount: safeCount(s.overdueCount),
+      shopName: String(s.shopName || '').trim().slice(0, 80),
+      updatedAt: safeCount(s.updatedAt) || null,
+    };
+  }
+  // Fallback live computation from synced orders if summary wasn't sent yet
+  const orders = Array.isArray(shopData.orders) ? shopData.orders : [];
+  const today = getIstNow().date;
+  const tomorrow = getIstNow(Date.now() + 86400000).date;
+  let pendingTotal = 0;
+  let pendingCount = 0;
+  let tomorrowCount = 0;
+  let overdueCount = 0;
+  for (const o of orders) {
+    const st = String(o?.status || '').toLowerCase();
+    const isDone = st.includes('deliver') || st.includes('cancel') || st.includes('complete');
+    if (!isDone) {
+      pendingCount++;
+      pendingTotal += safeMoney(o?.balance);
+      const dd = String(o?.deliveryDate || '').slice(0, 10);
+      if (dd === tomorrow) tomorrowCount++;
+      else if (dd && /^\d{4}-\d{2}-\d{2}$/.test(dd) && dd < today) overdueCount++;
+    }
+  }
+  return {
+    todaySales: 0,
+    todayExp: 0,
+    todayCash: 0,
+    todayUpi: 0,
+    pendingTotal: safeMoney(pendingTotal),
+    pendingCount,
+    tomorrowCount,
+    overdueCount,
+    shopName: '',
+    updatedAt: shopData.updatedAt || null,
+  };
+}
+
+export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '', cfg = {}) {
+  const query = String(rawQuery || '').trim().slice(0, MAX_ASSISTANT_QUERY_LEN);
+  const lang = detectAssistantLang(query, requestedLang);
+  const data = shopData && typeof shopData === 'object' ? shopData : {};
+  const shopCfg = {
+    ...(data.cfg && typeof data.cfg === 'object' ? data.cfg : {}),
+    ...(cfg && typeof cfg === 'object' ? cfg : {}),
+  };
+  if (!shopCfg.shopName && data.summary?.shopName) shopCfg.shopName = String(data.summary.shopName).slice(0, 80);
+
+  const low = query.toLowerCase();
+  const directory = buildCustomerDirectory(data);
+  const orders = Array.isArray(data.orders) ? data.orders : [];
+  const matchedCust = matchCustomer(query, directory);
+  const summary = getSummarySnapshot(data);
+
+  const baseResp = (overrides) => ({
+    intent: 'help',
+    lang,
+    customer: null,
+    orders: [],
+    summary: null,
+    deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+    spokenText: '',
+    ...overrides,
+  });
+
+  // 1. New Billing Hint
+  const isNewBill = /\b(new\s+bill(ing)?|bill(ing)?\s+podu|walk\s*-?\s*in\s+bill|create\s+bill|make\s+bill|add\s+bill)\b|பில்\s*போடு|புதிய\s*பில்|புது\s*பில்|பில்லிங்\s*போடு/i.test(low);
+  if (isNewBill) {
+    const amtMatch = query.match(/\b(\d{2,6}(?:\.\d{1,2})?)\b/);
+    const amt = amtMatch ? Number(amtMatch[1]) : 0;
+    const custName = matchedCust ? matchedCust.name : '';
+    let spoken = '';
+    if (lang === 'ta') {
+      spoken = custName
+        ? `${custName} க்கு புதிய பில் தயாராக உள்ளது${amt > 0 ? `, தொகை ${fmtAmt(amt, lang)}` : ''}. ஆப்பில் திறந்து சேமிக்கவும்.`
+        : `புதிய பில் தயாராக உள்ளது${amt > 0 ? `, தொகை ${fmtAmt(amt, lang)}` : ''}. ஆப்பில் திறந்து சேமிக்கவும்.`;
+    } else if (lang === 'tanglish') {
+      spoken = custName
+        ? `${custName} kku new bill ready ah irukku${amt > 0 ? `, amount ${fmtAmt(amt, lang)}` : ''}. App la open panni save pannunga.`
+        : `New bill ready ah irukku${amt > 0 ? `, amount ${fmtAmt(amt, lang)}` : ''}. App la open panni save pannunga.`;
+    } else {
+      spoken = custName
+        ? `Ready to create a new bill for ${custName}${amt > 0 ? ` of ${fmtAmt(amt, lang)}` : ''}. Open Own It to confirm and save.`
+        : `Ready to create a new bill${amt > 0 ? ` of ${fmtAmt(amt, lang)}` : ''}. Open Own It to confirm and save.`;
+    }
+    return baseResp({
+      intent: 'new_bill_hint',
+      customer: matchedCust ? { name: matchedCust.name, phone: matchedCust.phone, balance: matchedCust.balance } : null,
+      deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+      spokenText: stripForTts(spoken),
+    });
+  }
+
+  // Intent keyword detectors
+  const hasBalanceWord = /\b(balance|due|paakki|paaki|baaki|baki|pending\s+amount|tharanum|amount\s+due|payment\s+due)\b|பாக்கி|நிலுவை|பேலன்ஸ்|தரணும்|கொடுக்கணும்/i.test(low);
+  const hasOrderWord = /\b(orders?|status|ready|deliver(?:y|ies)|stitching|enna\s+order|irukku|iruka|irukka)\b|ஆர்டர்|நிலை|ரெடி|டெலிவரி/i.test(low);
+  const hasSummaryScope = /\b(today|innikki|inaikku|sales?|revenue|income|expenses?|selavu|tomorrow|naalaikku|naalai|overdue|late|summary|report|cash|upi|total|overall|all)\b|இன்றைய|இன்னைக்கு|விற்பனை|செலவு|நாளைக்கு|நாளை|ஓவர்டியூ|ரிப்போர்ட்|மொத்தம்/i.test(low);
+  const hasPendingOrdersWord = /\bpending\s+orders?\b/i.test(low);
+  const hasShopInfoWord = /\b(open|close|timing|timings|hours|rates?|price|cost|charges?|fees?)\b|நேரம்|திறந்த|கடை|விலை|ரேட்|கட்டணம்/i.test(low);
+
+  // 2. Customer Balance
+  if (hasBalanceWord && (matchedCust || !hasSummaryScope)) {
+    if (matchedCust) {
+      const custOrders = orders.filter(o =>
+        (matchedCust.phone && String(o?.phone10 || '').replace(/\D/g, '').slice(-10) === matchedCust.phone) ||
+        (o?.name && normName(o.name) === normName(matchedCust.name))
+      );
+      const orderBalSum = custOrders.reduce((acc, o) => acc + safeMoney(o?.balance), 0);
+      const due = Math.max(matchedCust.balance, safeMoney(orderBalSum));
+      let spoken = '';
+      if (due > 0) {
+        if (lang === 'ta') spoken = `${matchedCust.name} க்கு ${fmtAmt(due, lang)} பாக்கி உள்ளது.`;
+        else if (lang === 'tanglish') spoken = `${matchedCust.name} kku ${fmtAmt(due, lang)} balance irukku.`;
+        else spoken = `${matchedCust.name} has a pending balance of ${fmtAmt(due, lang)}.`;
+      } else {
+        if (lang === 'ta') spoken = `${matchedCust.name} க்கு பாக்கி எதுவும் இல்லை.`;
+        else if (lang === 'tanglish') spoken = `${matchedCust.name} kku balance ethuvum illai.`;
+        else spoken = `${matchedCust.name} has no pending balance.`;
+      }
+      return baseResp({
+        intent: 'customer_balance',
+        customer: { name: matchedCust.name, phone: matchedCust.phone, balance: due },
+        orders: custOrders.slice(0, MAX_ASSISTANT_ORDERS),
+        deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+        spokenText: stripForTts(spoken),
+      });
+    }
+    const { keptTokens } = extractCustomerQueryCandidates(query);
+    if (!keptTokens.length && summary.pendingTotal >= 0 && data.summary) {
+      const spoken = lang === 'ta'
+        ? `மொத்த நிலுவை தொகை ${fmtAmt(summary.pendingTotal, lang)}, ${summary.pendingCount} ஆர்டர்கள் நிலுவையில் உள்ளன.`
+        : lang === 'tanglish'
+          ? `Total pending balance ${fmtAmt(summary.pendingTotal, lang)}, ${summary.pendingCount} orders pending la irukku.`
+          : `Total pending balance is ${fmtAmt(summary.pendingTotal, lang)} across ${summary.pendingCount} pending orders.`;
+      return baseResp({
+        intent: 'today_summary',
+        summary,
+        deepLink: 'ownit://action/sales',
+        spokenText: stripForTts(spoken),
+      });
+    }
+    const notFound = lang === 'ta'
+      ? 'அந்த வாடிக்கையாளர் விவரம் கிடைக்கவில்லை. முழு பெயர் அல்லது போன் எண்ணை சொல்லவும்.'
+      : lang === 'tanglish'
+        ? 'Antha customer detail kidaikkalai. Full name illa phone number sollunga.'
+        : 'I could not find that customer. Please try the full name or phone number.';
+    return baseResp({ intent: 'customer_balance', spokenText: stripForTts(notFound) });
+  }
+
+  // 3. Today Summary (sales / pending orders / tomorrow delivery / overdue / expense)
+  if ((hasSummaryScope || hasPendingOrdersWord) && !(matchedCust && hasOrderWord)) {
+    const wantsTomorrow = /\b(tomorrow|naalaikku|naalai|nale)\b|நாளைக்கு|நாளை/i.test(low);
+    const wantsOverdue = /\b(overdue|late)\b|ஓவர்டியூ/i.test(low);
+    const wantsPending = /\bpending\b|நிலுவை/i.test(low);
+    const wantsExp = /\b(expenses?|selavu)\b|செலவு/i.test(low);
+    const parts = [];
+
+    if (wantsTomorrow && !/\bsales?\b/i.test(low)) {
+      if (lang === 'ta') parts.push(`நாளை டெலிவரிக்கு ${summary.tomorrowCount} ஆர்டர்கள் உள்ளன`);
+      else if (lang === 'tanglish') parts.push(`Naalaikku delivery kku ${summary.tomorrowCount} orders irukku`);
+      else parts.push(`You have ${summary.tomorrowCount} deliveries due tomorrow`);
+    } else if (wantsOverdue && !/\bsales?\b/i.test(low)) {
+      if (lang === 'ta') parts.push(`தாமதமான ஆர்டர்கள் ${summary.overdueCount} உள்ளன`);
+      else if (lang === 'tanglish') parts.push(`${summary.overdueCount} overdue orders irukku`);
+      else parts.push(`You have ${summary.overdueCount} overdue orders`);
+    } else if (wantsPending && !/\bsales?\b/i.test(low)) {
+      if (lang === 'ta') parts.push(`${summary.pendingCount} ஆர்டர்கள் நிலுவையில் உள்ளன, மொத்த பாக்கி ${fmtAmt(summary.pendingTotal, lang)}`);
+      else if (lang === 'tanglish') parts.push(`${summary.pendingCount} orders pending la irukku, total due ${fmtAmt(summary.pendingTotal, lang)}`);
+      else parts.push(`You have ${summary.pendingCount} pending orders with ${fmtAmt(summary.pendingTotal, lang)} due`);
+    } else if (wantsExp && !/\bsales?\b/i.test(low)) {
+      if (lang === 'ta') parts.push(`இன்றைய செலவு ${fmtAmt(summary.todayExp, lang)}`);
+      else if (lang === 'tanglish') parts.push(`Innikki selavu ${fmtAmt(summary.todayExp, lang)}`);
+      else parts.push(`Today's expenses are ${fmtAmt(summary.todayExp, lang)}`);
+    } else {
+      if (lang === 'ta') {
+        parts.push(`இன்றைய விற்பனை ${fmtAmt(summary.todaySales, lang)}`);
+        if (summary.todayExp > 0) parts.push(`செலவு ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`நிலுவை ஆர்டர்கள் ${summary.pendingCount}`);
+        if (summary.tomorrowCount > 0) parts.push(`நாளை டெலிவரி ${summary.tomorrowCount}`);
+        if (summary.overdueCount > 0) parts.push(`தாமத ஆர்டர்கள் ${summary.overdueCount}`);
+      } else if (lang === 'tanglish') {
+        parts.push(`Innikki sales ${fmtAmt(summary.todaySales, lang)}`);
+        if (summary.todayExp > 0) parts.push(`selavu ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`${summary.pendingCount} pending orders`);
+        if (summary.tomorrowCount > 0) parts.push(`naalaikku ${summary.tomorrowCount} delivery`);
+        if (summary.overdueCount > 0) parts.push(`${summary.overdueCount} overdue`);
+      } else {
+        parts.push(`Today's sales are ${fmtAmt(summary.todaySales, lang)}`);
+        if (summary.todayExp > 0) parts.push(`expenses ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`${summary.pendingCount} pending orders`);
+        if (summary.tomorrowCount > 0) parts.push(`${summary.tomorrowCount} deliveries tomorrow`);
+        if (summary.overdueCount > 0) parts.push(`${summary.overdueCount} overdue`);
+      }
+    }
+    return baseResp({
+      intent: 'today_summary',
+      summary,
+      deepLink: 'ownit://action/sales',
+      spokenText: stripForTts(parts.join(', ') + '.'),
+    });
+  }
+
+  // 4. Shop Info (reuse buildBotAutoReply)
+  if (hasShopInfoWord && !matchedCust) {
+    const botReply = buildBotAutoReply(query, '', shopCfg, data);
+    if (botReply) {
+      return baseResp({
+        intent: 'shop_info',
+        deepLink: 'ownit://voice?q=' + encodeURIComponent(query),
+        spokenText: stripForTts(botReply),
+      });
+    }
+  }
+
+  // 5. Customer Orders
+  if (hasOrderWord || matchedCust) {
+    if (matchedCust) {
+      const custOrders = orders.filter(o =>
+        (matchedCust.phone && String(o?.phone10 || '').replace(/\D/g, '').slice(-10) === matchedCust.phone) ||
+        (o?.name && normName(o.name) === normName(matchedCust.name))
+      ).slice(0, MAX_ASSISTANT_ORDERS);
+      const totalOrderBal = custOrders.reduce((acc, o) => acc + safeMoney(o?.balance), 0);
+      const bal = Math.max(matchedCust.balance, safeMoney(totalOrderBal));
+      let spoken = '';
+      if (custOrders.length > 0) {
+        const items = custOrders.map(o => {
+          const g = String(o?.garment || 'Order').trim().slice(0, 40);
+          const st = String(o?.status || 'Pending').trim().slice(0, 25);
+          const dt = o?.deliveryDate ? (lang === 'ta' ? `, டெலிவரி ${o.deliveryDate}` : `, delivery ${o.deliveryDate}`) : '';
+          return `${g} ${st}${dt}`;
+        });
+        if (lang === 'ta') {
+          spoken = `${matchedCust.name} க்கு ${custOrders.length} ஆர்டர் உள்ளது: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` பாக்கி ${fmtAmt(bal, lang)}.`;
+        } else if (lang === 'tanglish') {
+          spoken = `${matchedCust.name} kku ${custOrders.length} order irukku: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` Balance ${fmtAmt(bal, lang)}.`;
+        } else {
+          spoken = `${matchedCust.name} has ${custOrders.length} ${custOrders.length === 1 ? 'order' : 'orders'}: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` Balance due ${fmtAmt(bal, lang)}.`;
+        }
+      } else {
+        if (lang === 'ta') {
+          spoken = `${matchedCust.name} க்கு தற்போது ஆர்டர் எதுவும் இல்லை.${bal > 0 ? ` பாக்கி ${fmtAmt(bal, lang)}.` : ''}`;
+        } else if (lang === 'tanglish') {
+          spoken = `${matchedCust.name} kku active order ethuvum illai.${bal > 0 ? ` Balance ${fmtAmt(bal, lang)}.` : ''}`;
+        } else {
+          spoken = `${matchedCust.name} has no active orders right now.${bal > 0 ? ` Pending balance is ${fmtAmt(bal, lang)}.` : ''}`;
+        }
+      }
+      return baseResp({
+        intent: 'customer_orders',
+        customer: { name: matchedCust.name, phone: matchedCust.phone, balance: bal },
+        orders: custOrders,
+        deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+        spokenText: stripForTts(spoken),
+      });
+    }
+    const notFound = lang === 'ta'
+      ? 'அந்த வாடிக்கையாளர் ஆர்டர் கிடைக்கவில்லை. முழு பெயர் அல்லது போன் எண்ணை சொல்லவும்.'
+      : lang === 'tanglish'
+        ? 'Antha customer order kidaikkalai. Full name illa phone number sollunga.'
+        : 'I could not find orders for that customer. Please try the full name or phone number.';
+    return baseResp({ intent: 'customer_orders', spokenText: stripForTts(notFound) });
+  }
+
+  // 6. Help fallback
+  const helpText = lang === 'ta'
+    ? 'இன்றைய விற்பனை, நிலுவை ஆர்டர்கள், நாளை டெலிவரி, வாடிக்கையாளர் ஆர்டர் அல்லது புதிய பில் என்று கேட்கலாம்.'
+    : lang === 'tanglish'
+      ? 'Neenga today sales, pending orders, tomorrow delivery, customer order status, balance, illa new bill podu nu kekkalam.'
+      : 'You can ask for today sales, pending orders, tomorrow delivery, customer orders, customer balance, or say new bill to start billing.';
+  return baseResp({
+    intent: 'help',
+    deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+    spokenText: stripForTts(helpText),
+  });
 }
 
 function vaultFilePriority(name) {
@@ -1046,6 +1644,26 @@ export function createGatewayApp(opts = {}) {
     payLink: createRateLimiter({ windowMs: rateCfg.payLinkWindowMs || 60000, max: rateCfg.payLinkMax || 20, keyFn: req => `paylink:${req.params.shopId || req.ip}` }),
     webhook: createRateLimiter({ windowMs: rateCfg.webhookWindowMs || 60000, max: rateCfg.webhookMax || 120 }),
   };
+  const assistantLimiter = createRateLimiter({
+    windowMs: rateCfg.assistantWindowMs || 60000,
+    max: rateCfg.assistantMax || 60,
+    keyFn: req => `asst:${req.params.shopId || req.ip}`,
+  });
+
+  function extractRequestApiKey(req) {
+    const direct = String(req.get('x-api-key') || '').trim();
+    if (direct) return direct;
+    const auth = String(req.get('authorization') || '').trim();
+    const m = /^Bearer\s+(.+)$/i.exec(auth);
+    return m ? m[1].trim() : '';
+  }
+
+  function requireAuth(req, res, next) {
+    if (!API_KEY || !safeCompare(extractRequestApiKey(req), API_KEY)) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    next();
+  }
 
   app.use((req, res, next) => {
     if (req.path === '/p' || req.path === '/pay/webhook' || req.path === '/health') return next();
@@ -1055,10 +1673,7 @@ export function createGatewayApp(opts = {}) {
     ) {
       return next();
     }
-    if (!API_KEY || !safeCompare(String(req.get('x-api-key') || ''), API_KEY)) {
-      return res.status(401).json({ error: 'unauthorized' });
-    }
-    next();
+    return requireAuth(req, res, next);
   });
 
   app.param('shopId', (req, res, next, id) =>
@@ -1265,6 +1880,8 @@ export function createGatewayApp(opts = {}) {
       config: cfg,
       dataSummary: {
         ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
+        customersCount: Array.isArray(data.customers) ? data.customers.length : 0,
+        hasSummary: Boolean(data.summary),
         hasNightReport: Boolean(data.nightReportText),
         updatedAt: data.updatedAt || null,
       },
@@ -1296,26 +1913,110 @@ export function createGatewayApp(opts = {}) {
   app.post('/wa/:shopId/bot-data', sessionLimiter, (req, res) => {
     const id = req.params.shopId;
     const b = req.body || {};
-    const rawOrders = Array.isArray(b.orders) ? b.orders.slice(0, 300) : [];
+    const prevData = botStore.data[id] || {};
+    const rawOrders = Array.isArray(b.orders) ? b.orders.slice(0, 300) : (Array.isArray(prevData.orders) ? prevData.orders : []);
     const orders = rawOrders.map(o => ({
       id: String(o?.id || '').slice(0, 60),
       phone10: String(o?.phone10 || o?.phone || '').replace(/\D/g, '').slice(-10),
-      name: String(o?.name || '').slice(0, 60),
-      garment: String(o?.garment || '').slice(0, 50),
-      status: String(o?.status || 'Pending').slice(0, 30),
-      deliveryDate: String(o?.deliveryDate || '').slice(0, 20),
-      balance: Number.isFinite(Number(o?.balance)) ? Number(o.balance) : 0,
-    })).filter(o => o.phone10.length === 10);
-    const prevData = botStore.data[id] || {};
+      name: String(o?.name || '').trim().slice(0, 60),
+      garment: String(o?.garment || '').trim().slice(0, 50),
+      status: String(o?.status || 'Pending').trim().slice(0, 30),
+      deliveryDate: String(o?.deliveryDate || '').trim().slice(0, 20),
+      balance: Number.isFinite(Number(o?.balance)) ? Math.max(0, Number(o.balance)) : 0,
+    })).filter(o => o.phone10.length === 10 || (o.name.length > 0 && o.garment.length > 0));
+
+    let customers = Array.isArray(prevData.customers) ? prevData.customers : [];
+    if (Array.isArray(b.customers)) {
+      customers = b.customers.slice(0, MAX_BOT_CUSTOMERS).map(c => ({
+        name: String(c?.name || '').trim().slice(0, 60),
+        phone: String(c?.phone || c?.phone10 || '').replace(/\D/g, '').slice(-10),
+        balance: safeMoney(c?.balance),
+        activeOrders: safeCount(c?.activeOrders),
+      })).filter(c => c.name.length > 0 || c.phone.length === 10);
+    }
+
+    let summary = prevData.summary || null;
+    if (b.summary && typeof b.summary === 'object' && !Array.isArray(b.summary)) {
+      summary = {
+        todaySales: safeMoney(b.summary.todaySales),
+        todayExp: safeMoney(b.summary.todayExp),
+        todayCash: safeMoney(b.summary.todayCash),
+        todayUpi: safeMoney(b.summary.todayUpi),
+        pendingTotal: safeMoney(b.summary.pendingTotal),
+        pendingCount: safeCount(b.summary.pendingCount),
+        tomorrowCount: safeCount(b.summary.tomorrowCount),
+        overdueCount: safeCount(b.summary.overdueCount),
+        shopName: String(b.summary.shopName || '').trim().slice(0, 80),
+        updatedAt: safeCount(b.summary.updatedAt) || Date.now(),
+      };
+    }
+
     botStore.data[id] = {
       orders,
+      customers,
+      summary,
       shopOpen: b.shopOpen !== undefined ? Boolean(b.shopOpen) : (prevData.shopOpen !== false),
       nightReportText: b.nightReportText !== undefined ? String(b.nightReportText).slice(0, 6000) : (prevData.nightReportText || ''),
       updatedAt: Date.now(),
     };
     saveBotStoreAtomic();
     syncBotStoreToCloudVault().catch(() => {});
-    res.json({ ok: true, ordersCount: orders.length, hasNightReport: Boolean(botStore.data[id].nightReportText) });
+    res.json({
+      ok: true,
+      ordersCount: orders.length,
+      customersCount: customers.length,
+      hasSummary: Boolean(botStore.data[id].summary),
+      hasNightReport: Boolean(botStore.data[id].nightReportText),
+    });
+  });
+
+  // Google Home / Assistant / Routines / IFTTT / Tasker Webhook (authenticated via x-api-key or Bearer token)
+  app.get('/wa/:shopId/assistant/health', requireAuth, assistantLimiter, (req, res) => {
+    const id = req.params.shopId;
+    const data = botStore.data[id] || {};
+    res.json({
+      ok: true,
+      shopId: id,
+      version: GATEWAY_VERSION,
+      ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
+      customersCount: Array.isArray(data.customers) ? data.customers.length : 0,
+      hasSummary: Boolean(data.summary),
+      updatedAt: data.updatedAt || null,
+    });
+  });
+
+  app.post('/wa/:shopId/assistant/query', requireAuth, assistantLimiter, (req, res) => {
+    const id = req.params.shopId;
+    const b = req.body || {};
+    if (typeof b.query !== 'string') {
+      return res.status(400).json({ ok: false, error: 'query required' });
+    }
+    const query = b.query.trim();
+    if (!query) {
+      return res.status(400).json({ ok: false, error: 'query required' });
+    }
+    if (query.length > MAX_ASSISTANT_QUERY_LEN) {
+      return res.status(400).json({ ok: false, error: `query exceeds ${MAX_ASSISTANT_QUERY_LEN} chars` });
+    }
+    const maxOrders = Number.isFinite(Number(b.maxOrders))
+      ? Math.min(MAX_ASSISTANT_ORDERS, Math.max(1, Math.round(Number(b.maxOrders))))
+      : MAX_ASSISTANT_ORDERS;
+    const reqLang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : '';
+    const cfg = getBotConfig(id);
+    const data = botStore.data[id] || {};
+    const reply = buildAssistantReply(query, data, reqLang, cfg);
+    res.json({
+      ok: true,
+      shopId: id,
+      version: GATEWAY_VERSION,
+      intent: reply.intent,
+      lang: reply.lang,
+      customer: reply.customer,
+      orders: Array.isArray(reply.orders) ? reply.orders.slice(0, maxOrders) : [],
+      summary: reply.summary,
+      deepLink: reply.deepLink,
+      spokenText: reply.spokenText,
+    });
   });
 
   app.post('/wa/:shopId/night-report/send', sendLimiter, async (req, res) => {
