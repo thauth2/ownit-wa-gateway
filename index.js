@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.5.0';
+const GATEWAY_VERSION = '2.6.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -315,12 +315,167 @@ function levenshtein(a, b) {
 
 function detectAssistantLang(text, requestedLang) {
   const req = String(requestedLang || '').trim().toLowerCase();
-  if (req === 'ta' || req === 'en' || req === 'tanglish') return req;
-  if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
-  if (/\b(kku|ukku|enna|ellam|irukku|iruka|evvalavu|evalavu|innikki|inaikku|paakki|paaki|baaki|baki|podu|selavu|naalaikku|naalai|vanakkam|tharanum|vilai|kadai)\b/i.test(text)) {
+  if (req === 'ta' || req === 'en' || req === 'tanglish' || req === 'hi' || req === 'ml' || req === 'te') return req;
+  const s = String(text || '');
+  if (/[\u0B80-\u0BFF]/.test(s)) return 'ta';
+  if (/[\u0900-\u097F]/.test(s)) return 'hi';
+  if (/[\u0D00-\u0D7F]/.test(s)) return 'ml';
+  if (/[\u0C00-\u0C7F]/.test(s)) return 'te';
+  if (/\b(kku|ukku|enna|ellam|irukku|iruka|evvalavu|evalavu|innikki|inaikku|paakki|paaki|baaki|baki|podu|selavu|naalaikku|naalai|vanakkam|tharanum|vilai|kadai|entha|stage|vanthuruku|puthu)\b/i.test(s)) {
     return 'tanglish';
   }
-  return 'en';
+  if (/[a-zA-Z]{3,}/.test(s)) return 'en';
+  return 'ta';
+}
+
+function resolveGeminiApiKey(env = {}) {
+  const candidates = [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_AI_API_KEY',
+    'GEMINI_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+  ];
+  for (const name of candidates) {
+    const val = String(env[name] || '').trim();
+    if (val) return { key: val, envName: name };
+  }
+  for (const [rawName, rawVal] of Object.entries(env || {})) {
+    const trimmedName = String(rawName || '').trim();
+    if (/^(GEMINI|GOOGLE|GOOGLE_AI|GOOGLE_GEMINI)_?API_?KEY$/i.test(trimmedName) || /^GEMINI_?KEY$/i.test(trimmedName)) {
+      const val = String(rawVal || '').trim();
+      if (val) return { key: val, envName: trimmedName };
+    }
+  }
+  return { key: '', envName: '' };
+}
+
+function pcmToWavBuffer(pcmBuf, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const dataSize = pcmBuf.length;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuf]);
+}
+
+function chunkTtsText(text, maxLen = 170) {
+  const clean = stripForTts(text).slice(0, 520);
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const parts = clean.split(/(?<=[.!?।])\s+|,\s+/);
+  const chunks = [];
+  let cur = '';
+  for (const p of parts) {
+    const seg = p.trim();
+    if (!seg) continue;
+    if ((cur + ' ' + seg).trim().length <= maxLen) {
+      cur = (cur + ' ' + seg).trim();
+    } else {
+      if (cur) chunks.push(cur);
+      if (seg.length <= maxLen) {
+        cur = seg;
+      } else {
+        for (let i = 0; i < seg.length; i += maxLen) {
+          chunks.push(seg.slice(i, i + maxLen).trim());
+        }
+        cur = '';
+      }
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.slice(0, 4);
+}
+
+export async function synthesizeNaturalVoice({
+  text,
+  lang = 'ta',
+  apiKey = '',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 9000,
+} = {}) {
+  const cleanText = stripForTts(text).slice(0, 500);
+  if (!cleanText) throw new Error('text required');
+  if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
+
+  const detected = detectAssistantLang(cleanText, lang);
+  const gttsLangMap = { ta: 'ta', tanglish: 'ta', en: 'en', hi: 'hi', ml: 'ml', te: 'te' };
+  const tl = gttsLangMap[detected] || 'ta';
+
+  // 1. Try Gemini Native Neural Voice (warm natural female voice 'Aoede') if API key is configured
+  const key = String(apiKey || '').trim();
+  if (key) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), Math.min(8500, timeoutMs)) : null;
+    try {
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent';
+      const resp = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: cleanText }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
+            },
+          },
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (resp.ok) {
+        const j = await resp.json();
+        const inline = j?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          const rawBuf = Buffer.from(inline.data, 'base64');
+          const mime = String(inline.mimeType || '').toLowerCase();
+          if (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg')) {
+            return { buffer: rawBuf, contentType: mime.split(';')[0], provider: 'gemini-neural' };
+          }
+          const rateMatch = mime.match(/rate=(\d+)/);
+          const rate = rateMatch ? Number(rateMatch[1]) : 24000;
+          return { buffer: pcmToWavBuffer(rawBuf, rate), contentType: 'audio/wav', provider: 'gemini-neural' };
+        }
+      }
+    } catch {} finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // 2. Free Natural Voice MP3 fallback (zero key, supports ta / en / hi / ml / te cleanly)
+  const chunks = chunkTtsText(cleanText, 170);
+  const buffers = [];
+  for (const ch of chunks) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+      const u = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(ch)}`;
+      const r = await fetchImpl(u, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!r.ok) throw new Error(`TTS HTTP ${r.status}`);
+      const ab = await r.arrayBuffer();
+      const b = Buffer.from(ab);
+      if (b.length > 0) buffers.push(b);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  if (!buffers.length) throw new Error('TTS returned empty audio');
+  return { buffer: Buffer.concat(buffers), contentType: 'audio/mpeg', provider: 'natural-tts' };
 }
 
 function stripForTts(s) {
@@ -1022,6 +1177,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
 export async function callGeminiBackend({
   query,
   lang = '',
+  assistantName = '',
   context = {},
   apiKey = '',
   models = DEFAULT_GEMINI_MODELS,
@@ -1032,16 +1188,27 @@ export async function callGeminiBackend({
   if (!key) throw new Error('Gemini API key not configured');
   if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
 
-  const safeLang = detectAssistantLang(query, lang);
-  const langInstruction = safeLang === 'ta'
-    ? 'simple Tamil'
-    : (safeLang === 'tanglish' ? 'simple natural Tanglish' : 'clear simple English');
+  const reqLang = String(lang || '').trim().toLowerCase();
+  const safeLang = detectAssistantLang(query, reqLang);
+  const langNames = {
+    ta: 'warm, natural spoken Tamil (தமிழ் script)',
+    tanglish: 'warm, natural conversational Tanglish (Tamil words in English script)',
+    en: 'warm, clear, natural Indian English',
+    hi: 'warm, natural spoken Hindi (हिन्दी)',
+    ml: 'warm, natural spoken Malayalam (മലയാളം)',
+    te: 'warm, natural spoken Telugu (తెలుగు)',
+  };
+  const persona = String(assistantName || '').trim().slice(0, 32) || 'the shop AI assistant';
+  const langInstruction = reqLang === 'auto'
+    ? 'the exact same language the user spoke or typed (Tamil, Tanglish, English, Hindi, Malayalam, or Telugu — default to Tamil if unsure)'
+    : (langNames[safeLang] || langNames.ta);
   const systemText =
-    `You are the concise voice assistant for ${context.shop || 'this shop'}. ` +
+    `You are ${persona}, a warm, friendly, human-sounding voice assistant for ${context.shop || 'this shop'}. ` +
     'Answer strictly from the JSON shop snapshot below. Never invent orders, prices, dates, or balances. ' +
+    'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
     `Reply in 1 to 3 short, natural spoken sentences in ${langInstruction}. ` +
-    'Do NOT use markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly.\n\n' +
+    'Do NOT use markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly like a real human.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
 
   const body = {
@@ -1242,7 +1409,9 @@ export function createGatewayApp(opts = {}) {
   const versionFetcher = opts.fetchLatestBaileysVersion || fetchLatestBaileysVersion;
   const vaultFetch = opts.vaultFetch || globalThis.fetch;
   const aiFetch = opts.fetchImpl || globalThis.fetch;
-  const GEMINI_API_KEY = String(env.GEMINI_API_KEY || '').trim();
+  const geminiResolved = resolveGeminiApiKey(env);
+  const GEMINI_API_KEY = geminiResolved.key;
+  const GEMINI_KEY_ENV_NAME = geminiResolved.envName;
   const GEMINI_MODELS = parseGeminiModels(env.GEMINI_MODELS || env.GEMINI_MODEL);
   const geminiTimeoutMs = Number(opts.geminiTimeoutMs) > 0 ? Number(opts.geminiTimeoutMs) : DEFAULT_GEMINI_TIMEOUT_MS;
   const aiEnabled = Boolean(GEMINI_API_KEY && typeof aiFetch === 'function');
@@ -2336,6 +2505,8 @@ export function createGatewayApp(opts = {}) {
       version: GATEWAY_VERSION,
       aiEnabled,
       aiProvider: aiEnabled ? 'gemini' : 'rules',
+      aiKeyEnvName: GEMINI_KEY_ENV_NAME || null,
+      ttsAvailable: true,
       aiModels: aiEnabled ? GEMINI_MODELS : [],
       ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
       customersCount: Array.isArray(data.customers) ? data.customers.length : 0,
@@ -2361,6 +2532,7 @@ export function createGatewayApp(opts = {}) {
       ? Math.min(MAX_ASSISTANT_ORDERS, Math.max(1, Math.round(Number(b.maxOrders))))
       : MAX_ASSISTANT_ORDERS;
     const reqLang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : '';
+    const assistantName = typeof b.assistantName === 'string' ? b.assistantName.trim().slice(0, 32) : '';
     const cfg = getBotConfig(id);
     const data = botStore.data[id] || {};
     const useAI = b.useAI !== false;
@@ -2408,6 +2580,7 @@ export function createGatewayApp(opts = {}) {
         const aiRes = await callGeminiBackend({
           query,
           lang: reqLang,
+          assistantName,
           context: aiCtx,
           apiKey: GEMINI_API_KEY,
           models: GEMINI_MODELS,
@@ -2441,6 +2614,30 @@ export function createGatewayApp(opts = {}) {
       deepLink: reply.deepLink,
       spokenText,
     });
+  });
+
+  // Real Natural Human Voice TTS endpoint (Gemini Neural 'Aoede' -> Free Natural MP3 fallback)
+  app.post('/wa/:shopId/assistant/tts', requireAuth, assistantLimiter, async (req, res) => {
+    try {
+      const b = req.body || {};
+      const text = typeof b.text === 'string' ? b.text.trim() : '';
+      if (!text) return res.status(400).json({ ok: false, error: 'text required' });
+      if (text.length > 600) return res.status(400).json({ ok: false, error: 'text too long' });
+      const lang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : 'ta';
+      const audio = await synthesizeNaturalVoice({
+        text,
+        lang,
+        apiKey: GEMINI_API_KEY,
+        fetchImpl: aiFetch,
+      });
+      res.setHeader('Content-Type', audio.contentType);
+      res.setHeader('X-TTS-Provider', audio.provider);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(audio.buffer);
+    } catch (err) {
+      const safeMsg = sanitizeAiError(err?.message || String(err), GEMINI_API_KEY);
+      return res.status(502).json({ ok: false, error: safeMsg });
+    }
   });
 
   app.post('/wa/:shopId/night-report/send', sendLimiter, async (req, res) => {
