@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.2.0';
+const GATEWAY_VERSION = '2.3.0';
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -113,6 +113,64 @@ export function isVaultEligibleSessionFile(name) {
   if (name.endsWith('.bak') || name.includes('.tmp.')) return false;
   if (name.startsWith('message-')) return false; // ephemeral Baileys retry cache
   return true;
+}
+
+export function getIstNow(nowMs = Date.now()) {
+  const ist = new Date(nowMs + 330 * 60 * 1000); // UTC+05:30 (IST, no DST)
+  const date = ist.toISOString().slice(0, 10);
+  return {
+    date,
+    hour: ist.getUTCHours(),
+    minute: ist.getUTCMinutes(),
+  };
+}
+
+export function buildBotAutoReply(rawText, senderPhone, cfg = {}, data = {}) {
+  const txt = String(rawText || '').trim().toLowerCase();
+  if (!txt) return null;
+  const shopName = String(cfg.shopName || 'Shop').trim().slice(0, 80);
+  const ph10 = String(senderPhone || '').replace(/\D/g, '').slice(-10);
+
+  const isStatus = /\b(status|order|ready|delivery|pending|bill)\b|நிலை|ஆர்டர்|ரெடி|டெலிவரி/i.test(txt);
+  const isRate = /\b(rate|price|cost|charges|list|fees)\b|விலை|ரேட்|கட்டணம்/i.test(txt);
+  const isOpen = /\b(open|close|timing|timings|hours|time|shop)\b|நேரம்|திறந்த|கடை/i.test(txt);
+  const isGreet = /^(hi|hii+|hello|hey|vanakkam|namaste|help|menu)\b|வணக்கம்/i.test(txt);
+
+  if (isStatus) {
+    const orders = Array.isArray(data.orders) ? data.orders : [];
+    const mine = ph10.length === 10
+      ? orders.filter(o => String(o?.phone10 || '').replace(/\D/g, '').slice(-10) === ph10)
+      : [];
+    if (mine.length > 0) {
+      const lines = mine.slice(0, 5).map((o, i) => {
+        const g = o.garment ? String(o.garment).slice(0, 40) : 'Order';
+        const st = o.status ? String(o.status).slice(0, 30) : 'Pending';
+        const dt = o.deliveryDate ? ` (Delivery: ${String(o.deliveryDate).slice(0, 20)})` : '';
+        const bal = Number(o.balance) > 0 ? ` • Due: ₹${Number(o.balance).toFixed(0)}` : '';
+        return `${i + 1}. *${g}* — ${st}${dt}${bal}`;
+      });
+      return `🙏 *${shopName} — Order Status*\n\n${lines.join('\n')}\n\nThank you for choosing ${shopName}!`;
+    }
+    return `🙏 *${shopName}*\n\nNo active orders found for your number right now. Please reply with your *Bill / Order #* or call us for assistance.`;
+  }
+
+  if (isRate) {
+    const rateText = String(cfg.rateCardText || '').trim();
+    if (rateText) return `💰 *${shopName} — Rate Card*\n\n${rateText.slice(0, 1500)}`;
+    return `💰 *${shopName}*\nPlease share your design/requirement and our team will reply with the exact quote shortly.`;
+  }
+
+  if (isOpen) {
+    const openState = data.shopOpen === false ? '🔴 Currently CLOSED' : '🟢 Currently OPEN';
+    const hrs = String(cfg.openHours || '9:30 AM – 8:30 PM').trim().slice(0, 120);
+    return `🏪 *${shopName}*\n${openState}\n🕒 Timings: ${hrs}`;
+  }
+
+  if (isGreet) {
+    return `🙏 Vanakkam! Welcome to *${shopName}*.\n\nReply with:\n• *status* — Check your order status\n• *rate* — View our price list\n• *open* — Shop timings & status`;
+  }
+
+  return null;
 }
 
 function vaultFilePriority(name) {
@@ -252,6 +310,74 @@ export function createGatewayApp(opts = {}) {
     timers: new Map(),
     inFlight: new Map(),
   };
+
+  // Persistent Bot Config & Night Report state (generic, zero hardcoded shop secrets)
+  const BOT_STORE_FILE = path.join(DATA_DIR, 'bot-store.json');
+  const botStore = { configs: {}, data: {} };
+  const botCooldowns = new Map();
+  let botSaveSeq = 0;
+
+  try {
+    if (fs.existsSync(BOT_STORE_FILE)) {
+      const loaded = JSON.parse(fs.readFileSync(BOT_STORE_FILE, 'utf8'));
+      if (loaded && typeof loaded === 'object') {
+        if (loaded.configs && typeof loaded.configs === 'object') botStore.configs = loaded.configs;
+        if (loaded.data && typeof loaded.data === 'object') botStore.data = loaded.data;
+      }
+    }
+  } catch {}
+
+  function saveBotStoreAtomic() {
+    const tmp = `${BOT_STORE_FILE}.tmp.${process.pid}.${++botSaveSeq}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(botStore), 'utf8');
+      fs.renameSync(tmp, BOT_STORE_FILE);
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+
+  function getBotConfig(shopId) {
+    const cur = botStore.configs[shopId] || {};
+    return {
+      enabled: Boolean(cur.enabled),
+      shopName: String(cur.shopName || '').slice(0, 80),
+      openHours: String(cur.openHours || '9:30 AM – 8:30 PM').slice(0, 120),
+      rateCardText: String(cur.rateCardText || '').slice(0, 2000),
+      ownerPhone: String(cur.ownerPhone || '').replace(/\D/g, '').slice(-12),
+      nightReportEnabled: Boolean(cur.nightReportEnabled),
+      nightReportHourIST: Number.isInteger(cur.nightReportHourIST) ? Math.min(23, Math.max(0, cur.nightReportHourIST)) : 21,
+      nightReportMinuteIST: Number.isInteger(cur.nightReportMinuteIST) ? Math.min(59, Math.max(0, cur.nightReportMinuteIST)) : 0,
+      autoReplyCooldownSec: Number.isFinite(Number(cur.autoReplyCooldownSec)) ? Math.min(3600, Math.max(5, Math.round(Number(cur.autoReplyCooldownSec)))) : 60,
+      lastNightReportDate: String(cur.lastNightReportDate || '').slice(0, 10),
+      lastNightReportAt: cur.lastNightReportAt || null,
+      repliesSent: Number(cur.repliesSent) || 0,
+    };
+  }
+
+  async function syncBotStoreToCloudVault() {
+    if (!cloudVault.enabled) return false;
+    try {
+      const payload = { 'bot-store.json': Buffer.from(JSON.stringify(botStore), 'utf8').toString('base64') };
+      const envelope = encryptSessionPayload(payload, 'botcfg', BACKUP_KEY);
+      const url = `${BACKUP_URL}/botcfg.json`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      try {
+        const resp = await vaultFetch(url, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(envelope),
+          signal: ctrl.signal,
+        });
+        return Boolean(resp && resp.ok);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    }
+  }
 
   // shopId -> { sock, status, statusAt, qr, qrAt, number, retries, queue, queueDepth, sentCount, failedCount, lastSentAt, lastError, credsQueue, connecting, reconnectTimer, _lastWaVersion }
   const sessions = new Map();
@@ -552,6 +678,23 @@ export function createGatewayApp(opts = {}) {
       }
       for (const [shopId, envelope] of Object.entries(data)) {
         if (!validShop(shopId) || !envelope || typeof envelope !== 'object') continue;
+        if (shopId === 'botcfg') {
+          try {
+            const dec = decryptSessionPayload(envelope, 'botcfg', BACKUP_KEY);
+            if (typeof dec['bot-store.json'] === 'string') {
+              const parsed = JSON.parse(Buffer.from(dec['bot-store.json'], 'base64').toString('utf8'));
+              if (parsed && typeof parsed === 'object') {
+                if (parsed.configs && typeof parsed.configs === 'object') botStore.configs = parsed.configs;
+                if (parsed.data && typeof parsed.data === 'object') botStore.data = parsed.data;
+                saveBotStoreAtomic();
+                console.log('[cloud-vault] restored botcfg');
+              }
+            }
+          } catch (bErr) {
+            console.error('[cloud-vault] botcfg restore error:', bErr?.message || bErr);
+          }
+          continue;
+        }
         const dir = path.join(SESSIONS_DIR, shopId);
         if (fs.existsSync(path.join(dir, 'creds.json'))) continue;
         try {
@@ -694,6 +837,45 @@ export function createGatewayApp(opts = {}) {
             .then(() => saveCreds())
             .then(() => scheduleCloudBackup(shopId))
             .catch(err => console.error(`[${shopId}] saveCreds error:`, err?.message || err));
+        });
+
+        sock.ev.on('messages.upsert', async ev => {
+          try {
+            if (sessions.get(shopId) !== s || s.sock !== sock) return;
+            if (!ev || ev.type !== 'notify' || !Array.isArray(ev.messages)) return;
+            const cfg = getBotConfig(shopId);
+            if (!cfg.enabled) return;
+            const nowSec = Math.floor(Date.now() / 1000);
+            for (const msg of ev.messages) {
+              if (!msg || !msg.key || msg.key.fromMe) continue;
+              const jid = String(msg.key.remoteJid || '');
+              if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@newsletter')) continue;
+              const tsSec = Number(msg.messageTimestamp || 0);
+              if (tsSec > 0 && nowSec - tsSec > 120) continue;
+              const text = String(
+                msg.message?.conversation ||
+                msg.message?.extendedTextMessage?.text ||
+                msg.message?.buttonsResponseMessage?.selectedDisplayText ||
+                ''
+              ).trim();
+              if (!text) continue;
+              const reply = buildBotAutoReply(text, jid.split('@')[0], cfg, botStore.data[shopId] || {});
+              if (!reply) continue;
+              const cdKey = `${shopId}:${jid}`;
+              const nowMs = Date.now();
+              if (botCooldowns.get(cdKey) && nowMs - botCooldowns.get(cdKey) < cfg.autoReplyCooldownSec * 1000) continue;
+              botCooldowns.set(cdKey, nowMs);
+              if (botCooldowns.size > 1000) {
+                const oldest = botCooldowns.keys().next().value;
+                if (oldest !== undefined) botCooldowns.delete(oldest);
+              }
+              await enqueue(s, () => s.sock.sendMessage(jid, { text: reply }), shopId).catch(() => {});
+              botStore.configs[shopId] = { ...(botStore.configs[shopId] || {}), repliesSent: (Number(botStore.configs[shopId]?.repliesSent) || 0) + 1 };
+              saveBotStoreAtomic();
+            }
+          } catch (botErr) {
+            console.error(`[${shopId}] bot upsert error:`, botErr?.message || botErr);
+          }
         });
 
         sock.ev.on('connection.update', async u => {
@@ -1073,6 +1255,116 @@ export function createGatewayApp(opts = {}) {
     limiters: payLimiters,
   });
 
+  // 24x7 Auto-Reply Bot & Night Report config APIs (authenticated)
+  app.get('/wa/:shopId/bot-config', (req, res) => {
+    const id = req.params.shopId;
+    const cfg = getBotConfig(id);
+    const data = botStore.data[id] || {};
+    res.json({
+      ok: true,
+      config: cfg,
+      dataSummary: {
+        ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
+        hasNightReport: Boolean(data.nightReportText),
+        updatedAt: data.updatedAt || null,
+      },
+    });
+  });
+
+  app.post('/wa/:shopId/bot-config', sessionLimiter, (req, res) => {
+    const id = req.params.shopId;
+    const b = req.body || {};
+    const prev = getBotConfig(id);
+    const next = {
+      ...prev,
+      enabled: b.enabled !== undefined ? Boolean(b.enabled) : prev.enabled,
+      shopName: b.shopName !== undefined ? String(b.shopName).trim().slice(0, 80) : prev.shopName,
+      openHours: b.openHours !== undefined ? String(b.openHours).trim().slice(0, 120) : prev.openHours,
+      rateCardText: b.rateCardText !== undefined ? String(b.rateCardText).trim().slice(0, 2000) : prev.rateCardText,
+      ownerPhone: b.ownerPhone !== undefined ? String(b.ownerPhone).replace(/\D/g, '').slice(-12) : prev.ownerPhone,
+      nightReportEnabled: b.nightReportEnabled !== undefined ? Boolean(b.nightReportEnabled) : prev.nightReportEnabled,
+      nightReportHourIST: b.nightReportHourIST !== undefined ? Math.min(23, Math.max(0, Math.round(Number(b.nightReportHourIST) || 21))) : prev.nightReportHourIST,
+      nightReportMinuteIST: b.nightReportMinuteIST !== undefined ? Math.min(59, Math.max(0, Math.round(Number(b.nightReportMinuteIST) || 0))) : prev.nightReportMinuteIST,
+      autoReplyCooldownSec: b.autoReplyCooldownSec !== undefined ? Math.min(3600, Math.max(5, Math.round(Number(b.autoReplyCooldownSec) || 60))) : prev.autoReplyCooldownSec,
+    };
+    botStore.configs[id] = next;
+    saveBotStoreAtomic();
+    syncBotStoreToCloudVault().catch(() => {});
+    res.json({ ok: true, config: next });
+  });
+
+  app.post('/wa/:shopId/bot-data', sessionLimiter, (req, res) => {
+    const id = req.params.shopId;
+    const b = req.body || {};
+    const rawOrders = Array.isArray(b.orders) ? b.orders.slice(0, 300) : [];
+    const orders = rawOrders.map(o => ({
+      id: String(o?.id || '').slice(0, 60),
+      phone10: String(o?.phone10 || o?.phone || '').replace(/\D/g, '').slice(-10),
+      name: String(o?.name || '').slice(0, 60),
+      garment: String(o?.garment || '').slice(0, 50),
+      status: String(o?.status || 'Pending').slice(0, 30),
+      deliveryDate: String(o?.deliveryDate || '').slice(0, 20),
+      balance: Number.isFinite(Number(o?.balance)) ? Number(o.balance) : 0,
+    })).filter(o => o.phone10.length === 10);
+    const prevData = botStore.data[id] || {};
+    botStore.data[id] = {
+      orders,
+      shopOpen: b.shopOpen !== undefined ? Boolean(b.shopOpen) : (prevData.shopOpen !== false),
+      nightReportText: b.nightReportText !== undefined ? String(b.nightReportText).slice(0, 6000) : (prevData.nightReportText || ''),
+      updatedAt: Date.now(),
+    };
+    saveBotStoreAtomic();
+    syncBotStoreToCloudVault().catch(() => {});
+    res.json({ ok: true, ordersCount: orders.length, hasNightReport: Boolean(botStore.data[id].nightReportText) });
+  });
+
+  app.post('/wa/:shopId/night-report/send', sendLimiter, async (req, res) => {
+    try {
+      const id = req.params.shopId;
+      const cfg = getBotConfig(id);
+      const data = botStore.data[id] || {};
+      const phone = String((req.body && req.body.phone) || cfg.ownerPhone || '').replace(/\D/g, '');
+      const text = String((req.body && req.body.text) || data.nightReportText || '').trim();
+      if (!phone) return res.status(400).json({ error: 'ownerPhone required' });
+      if (!text) return res.status(400).json({ error: 'nightReportText required' });
+      const ist = getIstNow();
+      const out = await sendTextTo(id, phone, text, { idempotencyKey: `night_manual_${id}_${ist.date}_${Date.now()}` });
+      botStore.configs[id] = { ...(botStore.configs[id] || {}), lastNightReportDate: ist.date, lastNightReportAt: Date.now() };
+      saveBotStoreAtomic();
+      syncBotStoreToCloudVault().catch(() => {});
+      res.json({ ok: true, sent: out, date: ist.date });
+    } catch (e) {
+      res.status(e.status || 500).json({ error: e.message });
+    }
+  });
+
+  async function runNightReportTick(nowMs = Date.now()) {
+    const ist = getIstNow(nowMs);
+    let sentCount = 0;
+    for (const [id, s] of sessions.entries()) {
+      if (!s || s.status !== 'connected' || !s.sock) continue;
+      const cfg = getBotConfig(id);
+      if (!cfg.nightReportEnabled || !cfg.ownerPhone) continue;
+      if (cfg.lastNightReportDate === ist.date) continue;
+      const targetMin = cfg.nightReportHourIST * 60 + cfg.nightReportMinuteIST;
+      const curMin = ist.hour * 60 + ist.minute;
+      if (curMin < targetMin || curMin > targetMin + 30) continue;
+      const text = String((botStore.data[id] && botStore.data[id].nightReportText) || '').trim();
+      if (!text) continue;
+      try {
+        await sendTextTo(id, cfg.ownerPhone, text, { idempotencyKey: `night_auto_${id}_${ist.date}` });
+        botStore.configs[id] = { ...(botStore.configs[id] || {}), lastNightReportDate: ist.date, lastNightReportAt: nowMs };
+        saveBotStoreAtomic();
+        syncBotStoreToCloudVault().catch(() => {});
+        sentCount++;
+        console.log(`[night-report] sent ${id} for ${ist.date}`);
+      } catch (nrErr) {
+        console.error(`[night-report] failed ${id}:`, nrErr?.message || nrErr);
+      }
+    }
+    return sentCount;
+  }
+
   // Protected admin diagnostics for operational visibility
   app.get('/wa/_admin/diagnostics', (_req, res) => {
     const shopStats = {};
@@ -1237,6 +1529,7 @@ export function createGatewayApp(opts = {}) {
     startSession,
     enqueue,
     runWatchdogTick,
+    runNightReportTick,
     restoreSavedSessions,
     restoreCloudSessions,
     backupShopToCloud,
@@ -1253,6 +1546,7 @@ if (isMain) {
   const gw = createGatewayApp();
   let watchdogTimer = null;
   let maintenanceTimer = null;
+  let nightReportTimer = null;
   const server = gw.app.listen(PORT, '0.0.0.0', () => {
     console.log('WA gateway on :' + PORT);
     (async () => {
@@ -1264,6 +1558,10 @@ if (isMain) {
       gw.pruneStaleMessageCache().catch(() => {});
       gw.restoreSavedSessions();
       watchdogTimer = setInterval(() => gw.runWatchdogTick(), 30000);
+      nightReportTimer = setInterval(() => {
+        gw.runNightReportTick().catch(() => {});
+      }, 60000);
+      nightReportTimer.unref?.();
       maintenanceTimer = setInterval(() => {
         gw.pruneStaleMessageCache().catch(() => {});
         gw.backupAllConnectedShops().catch(() => {});
@@ -1275,6 +1573,7 @@ if (isMain) {
   async function shutdown(signal) {
     console.log(`Shutting down on ${signal}...`);
     if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+    if (nightReportTimer) { clearInterval(nightReportTimer); nightReportTimer = null; }
     if (maintenanceTimer) { clearInterval(maintenanceTimer); maintenanceTimer = null; }
     await gw.shutdownSessions();
     server.close(() => process.exit(0));
