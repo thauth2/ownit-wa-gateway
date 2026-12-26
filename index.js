@@ -33,10 +33,15 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.4.1';
+const GATEWAY_VERSION = '2.5.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
+const DEFAULT_GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
+const DEFAULT_GEMINI_TIMEOUT_MS = 12000;
+const MAX_AI_CONTEXT_ORDERS = 50;
+const MAX_AI_CONTEXT_BALANCES = 40;
+const MAX_AI_CONTEXT_STAGES = 16;
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -872,6 +877,251 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
   });
 }
 
+// ---------- Backend Gemini AI Helpers (pure, zero PII / zero hardcoded keys) ----------
+export function parseGeminiModels(raw) {
+  const list = String(raw || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(s => /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(s));
+  if (!list.length) return [...DEFAULT_GEMINI_MODELS];
+  const seen = new Set();
+  const out = [];
+  for (const m of list.concat(DEFAULT_GEMINI_MODELS)) {
+    const k = m.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(m);
+  }
+  return out;
+}
+
+export function extractGeminiText(json) {
+  const parts = json?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  const out = [];
+  for (const pt of parts) {
+    if (!pt || pt.thought) continue;
+    if (typeof pt.text === 'string' && pt.text.trim()) out.push(pt.text);
+  }
+  return out.join(' ').replace(/[*_`#]+/g, '').replace(/\s+/g, ' ').trim();
+}
+
+export function sanitizeAiError(rawMsg, apiKey = '') {
+  let msg = String(rawMsg || 'AI error').trim();
+  if (apiKey && msg.includes(apiKey)) {
+    msg = msg.split(apiKey).join('[redacted]');
+  }
+  msg = msg.replace(/AIza[A-Za-z0-9_-]{10,}/g, '[redacted]');
+  msg = msg.replace(/\s+/g, ' ').trim();
+  return msg.slice(0, 180) || 'AI error';
+}
+
+export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
+  const hasClient = Boolean(rawCtx && typeof rawCtx === 'object' && !Array.isArray(rawCtx));
+  const cloudOrders = Array.isArray(fallbackData.orders) ? fallbackData.orders : [];
+  const cloudCustomers = Array.isArray(fallbackData.customers) ? fallbackData.customers : [];
+  const cloudSummary = getSummarySnapshot(fallbackData);
+
+  const clientOrders = hasClient && Array.isArray(rawCtx.activeOrders) ? rawCtx.activeOrders : null;
+  const clientBalances = hasClient && Array.isArray(rawCtx.topPendingBalances) ? rawCtx.topPendingBalances : null;
+  const clientSummary = hasClient && rawCtx.summary && typeof rawCtx.summary === 'object' && !Array.isArray(rawCtx.summary)
+    ? rawCtx.summary
+    : null;
+  const clientStages = hasClient && rawCtx.stages && typeof rawCtx.stages === 'object' && !Array.isArray(rawCtx.stages)
+    ? rawCtx.stages
+    : null;
+
+  const useClient = Boolean(clientSummary || (clientOrders && clientOrders.length > 0) || (clientBalances && clientBalances.length > 0));
+  const hasCloud = Boolean(cloudOrders.length > 0 || cloudCustomers.length > 0 || fallbackData.summary);
+
+  const shopNameRaw = (hasClient && rawCtx.shop) || fallbackData.summary?.shopName || cfg.shopName || 'Shop';
+  const businessRaw = (hasClient && rawCtx.business) || '';
+  const todayDateRaw = (hasClient && rawCtx.todayDate) || getIstNow().date;
+
+  const hasClientOrders = Array.isArray(clientOrders);
+  const hasClientBalances = Array.isArray(clientBalances);
+  const rawActiveOrders = useClient
+    ? (hasClientOrders ? clientOrders : cloudOrders)
+    : cloudOrders;
+  const activeOrders = rawActiveOrders.slice(0, MAX_AI_CONTEXT_ORDERS).map(o => ({
+    customer: String(o?.customer || o?.name || 'Customer').trim().slice(0, 40),
+    item: String(o?.item || o?.garment || 'Order').trim().slice(0, 40),
+    stage: String(o?.stage || o?.status || 'Pending').trim().slice(0, 24),
+    delivery: String(o?.delivery || o?.deliveryDate || '').trim().slice(0, 12),
+    balance: safeMoney(o?.balance),
+  }));
+
+  const stages = {};
+  if (clientStages && Object.keys(clientStages).length > 0) {
+    for (const [k, v] of Object.entries(clientStages).slice(0, MAX_AI_CONTEXT_STAGES)) {
+      const sk = String(k || '').trim().slice(0, 30);
+      if (sk && sk !== '__proto__' && sk !== 'constructor' && sk !== 'prototype') {
+        stages[sk] = safeCount(v);
+      }
+    }
+  } else {
+    for (const o of activeOrders) {
+      const st = o.stage || 'Pending';
+      if (Object.keys(stages).length >= MAX_AI_CONTEXT_STAGES && stages[st] === undefined) continue;
+      stages[st] = (stages[st] || 0) + 1;
+    }
+  }
+
+  let topPendingBalances = [];
+  if (useClient && hasClientBalances) {
+    topPendingBalances = clientBalances
+      .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
+      .filter(c => c.name && c.balance > 0)
+      .slice(0, MAX_AI_CONTEXT_BALANCES);
+  } else {
+    topPendingBalances = cloudCustomers
+      .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
+      .filter(c => c.name && c.balance > 0)
+      .sort((a, b) => b.balance - a.balance)
+      .slice(0, MAX_AI_CONTEXT_BALANCES);
+  }
+
+  const summary = clientSummary
+    ? {
+        todaySales: safeMoney(clientSummary.todaySales),
+        todayBills: safeCount(clientSummary.todayBills),
+        todayCash: safeMoney(clientSummary.todayCash),
+        todayUpi: safeMoney(clientSummary.todayUpi),
+        todayExpense: safeMoney(clientSummary.todayExpense),
+        pendingTotalDue: safeMoney(clientSummary.pendingTotalDue ?? clientSummary.pendingTotal),
+        activeOrdersCount: safeCount(clientSummary.activeOrdersCount ?? clientSummary.pendingCount),
+        dueToday: safeCount(clientSummary.dueToday),
+        dueTomorrow: safeCount(clientSummary.dueTomorrow ?? clientSummary.tomorrowCount),
+        overdue: safeCount(clientSummary.overdue ?? clientSummary.overdueCount),
+      }
+    : {
+        todaySales: safeMoney(cloudSummary.todaySales),
+        todayBills: safeCount(cloudSummary.todayBills),
+        todayCash: safeMoney(cloudSummary.todayCash),
+        todayUpi: safeMoney(cloudSummary.todayUpi),
+        todayExpense: safeMoney(cloudSummary.todayExp),
+        pendingTotalDue: safeMoney(cloudSummary.pendingTotal),
+        activeOrdersCount: safeCount(cloudSummary.pendingCount),
+        dueToday: 0,
+        dueTomorrow: safeCount(cloudSummary.tomorrowCount),
+        overdue: safeCount(cloudSummary.overdueCount),
+      };
+
+  return {
+    shop: String(shopNameRaw).trim().slice(0, 80) || 'Shop',
+    business: String(businessRaw).trim().slice(0, 20),
+    todayDate: String(todayDateRaw).trim().slice(0, 20),
+    summary,
+    stages,
+    activeOrders,
+    topPendingBalances,
+    dataSource: useClient ? 'client' : (hasCloud ? 'cloud' : 'empty'),
+  };
+}
+
+export async function callGeminiBackend({
+  query,
+  lang = '',
+  context = {},
+  apiKey = '',
+  models = DEFAULT_GEMINI_MODELS,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_GEMINI_TIMEOUT_MS,
+} = {}) {
+  const key = String(apiKey || '').trim();
+  if (!key) throw new Error('Gemini API key not configured');
+  if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
+
+  const safeLang = detectAssistantLang(query, lang);
+  const langInstruction = safeLang === 'ta'
+    ? 'simple Tamil'
+    : (safeLang === 'tanglish' ? 'simple natural Tanglish' : 'clear simple English');
+  const systemText =
+    `You are the concise voice assistant for ${context.shop || 'this shop'}. ` +
+    'Answer strictly from the JSON shop snapshot below. Never invent orders, prices, dates, or balances. ' +
+    'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
+    `Reply in 1 to 3 short, natural spoken sentences in ${langInstruction}. ` +
+    'Do NOT use markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly.\n\n' +
+    `SHOP_DATA=${JSON.stringify(context)}`;
+
+  const body = {
+    systemInstruction: { parts: [{ text: systemText }] },
+    contents: [{ role: 'user', parts: [{ text: String(query || '').trim().slice(0, MAX_ASSISTANT_QUERY_LEN) }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+  };
+
+  const modelList = Array.isArray(models) && models.length ? models : DEFAULT_GEMINI_MODELS;
+  const totalBudgetMs = Math.max(200, Number(timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
+  const deadline = Date.now() + totalBudgetMs;
+  let lastErr = 'Gemini model unavailable';
+
+  for (let idx = 0; idx < modelList.length; idx++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 100) {
+      lastErr = 'Gemini request timed out';
+      break;
+    }
+    const model = modelList[idx];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), remainingMs) : null;
+    try {
+      const resp = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key,
+        },
+        body: JSON.stringify(body),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const raw = await resp.text();
+      let j = null;
+      try { j = JSON.parse(raw); } catch {}
+
+      if (!resp.ok) {
+        const errMsg = sanitizeAiError(j?.error?.message || `HTTP ${resp.status}`, key);
+        lastErr = errMsg;
+        const isAuthErr = resp.status === 401 || resp.status === 403;
+        if (isAuthErr) {
+          const authErr = new Error(errMsg);
+          authErr.fatal = true;
+          throw authErr;
+        }
+        const isRetryableModelErr = resp.status === 404
+          || resp.status === 429
+          || resp.status >= 500
+          || (resp.status === 400 && /model|not found|not supported|deprecated/i.test(errMsg));
+        if (isRetryableModelErr && idx + 1 < modelList.length) continue;
+        const fatalErr = new Error(errMsg);
+        fatalErr.fatal = true;
+        throw fatalErr;
+      }
+
+      const txt = extractGeminiText(j);
+      if (!txt) {
+        const reason = j?.candidates?.[0]?.finishReason || 'empty';
+        lastErr = `Empty response from Gemini (${reason})`;
+        if (idx + 1 < modelList.length) continue;
+        throw new Error(lastErr);
+      }
+      return { ok: true, text: stripForTts(txt), model };
+    } catch (err) {
+      const msg = err?.name === 'AbortError'
+        ? 'Gemini request timed out'
+        : sanitizeAiError(err?.message || String(err), key);
+      lastErr = msg;
+      const isFatalAuth = Boolean(err?.fatal) || (/api key|unauthorized|permission|forbidden/i.test(msg) && !/quota|rate/i.test(msg));
+      if (isFatalAuth || idx + 1 >= modelList.length) {
+        throw new Error(msg);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw new Error(sanitizeAiError(lastErr, key));
+}
+
 function vaultFilePriority(name) {
   if (name === 'creds.json') return 0;
   if (name.startsWith('app-')) return 1;
@@ -991,6 +1241,11 @@ export function createGatewayApp(opts = {}) {
   const authStateFactory = opts.useMultiFileAuthState || useMultiFileAuthState;
   const versionFetcher = opts.fetchLatestBaileysVersion || fetchLatestBaileysVersion;
   const vaultFetch = opts.vaultFetch || globalThis.fetch;
+  const aiFetch = opts.fetchImpl || globalThis.fetch;
+  const GEMINI_API_KEY = String(env.GEMINI_API_KEY || '').trim();
+  const GEMINI_MODELS = parseGeminiModels(env.GEMINI_MODELS || env.GEMINI_MODEL);
+  const geminiTimeoutMs = Number(opts.geminiTimeoutMs) > 0 ? Number(opts.geminiTimeoutMs) : DEFAULT_GEMINI_TIMEOUT_MS;
+  const aiEnabled = Boolean(GEMINI_API_KEY && typeof aiFetch === 'function');
   const BACKUP_URL = String(env.SESSION_BACKUP_URL || '').trim().replace(/\.json$/i, '').replace(/\/+$/, '');
   const BACKUP_KEY = String(env.SESSION_BACKUP_KEY || API_KEY || '').trim();
   const backupDebounceMs = Number.isFinite(Number(opts.backupDebounceMs)) ? Math.max(0, Number(opts.backupDebounceMs)) : 45000;
@@ -2079,6 +2334,9 @@ export function createGatewayApp(opts = {}) {
       ok: true,
       shopId: id,
       version: GATEWAY_VERSION,
+      aiEnabled,
+      aiProvider: aiEnabled ? 'gemini' : 'rules',
+      aiModels: aiEnabled ? GEMINI_MODELS : [],
       ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
       customersCount: Array.isArray(data.customers) ? data.customers.length : 0,
       hasSummary: Boolean(data.summary),
@@ -2086,7 +2344,7 @@ export function createGatewayApp(opts = {}) {
     });
   });
 
-  app.post('/wa/:shopId/assistant/query', requireAuth, assistantLimiter, (req, res) => {
+  app.post('/wa/:shopId/assistant/query', requireAuth, assistantLimiter, async (req, res) => {
     const id = req.params.shopId;
     const b = req.body || {};
     if (typeof b.query !== 'string') {
@@ -2105,18 +2363,83 @@ export function createGatewayApp(opts = {}) {
     const reqLang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : '';
     const cfg = getBotConfig(id);
     const data = botStore.data[id] || {};
-    const reply = buildAssistantReply(query, data, reqLang, cfg);
+    const useAI = b.useAI !== false;
+    const aiCtx = sanitizeAssistantContext(b.context, data, cfg);
+
+    // Prefer fresh live client context for rule-based fallback too; use cloud store when no client snapshot was sent
+    const replyData = aiCtx.dataSource === 'client'
+      ? {
+          orders: aiCtx.activeOrders.map(o => ({
+            name: o.customer,
+            garment: o.item,
+            status: o.stage,
+            deliveryDate: o.delivery,
+            balance: o.balance,
+          })),
+          customers: aiCtx.topPendingBalances.map(c => ({
+            name: c.name,
+            balance: c.balance,
+          })),
+          summary: {
+            todaySales: aiCtx.summary.todaySales,
+            todayBills: aiCtx.summary.todayBills,
+            todayExp: aiCtx.summary.todayExpense,
+            todayCash: aiCtx.summary.todayCash,
+            todayUpi: aiCtx.summary.todayUpi,
+            pendingTotal: aiCtx.summary.pendingTotalDue,
+            pendingCount: aiCtx.summary.activeOrdersCount,
+            dueToday: aiCtx.summary.dueToday,
+            tomorrowCount: aiCtx.summary.dueTomorrow,
+            overdueCount: aiCtx.summary.overdue,
+            shopName: aiCtx.shop,
+          },
+          shopOpen: data.shopOpen !== false,
+        }
+      : data;
+
+    const reply = buildAssistantReply(query, replyData, reqLang, cfg);
+    let source = 'rules';
+    let model = null;
+    let spokenText = reply.spokenText;
+    let aiFallbackReason = null;
+
+    if (aiEnabled && useAI) {
+      try {
+        const aiRes = await callGeminiBackend({
+          query,
+          lang: reqLang,
+          context: aiCtx,
+          apiKey: GEMINI_API_KEY,
+          models: GEMINI_MODELS,
+          fetchImpl: aiFetch,
+          timeoutMs: geminiTimeoutMs,
+        });
+        if (aiRes && aiRes.text) {
+          source = 'gemini';
+          model = aiRes.model;
+          spokenText = aiRes.text;
+        }
+      } catch (err) {
+        aiFallbackReason = sanitizeAiError(err?.message || String(err), GEMINI_API_KEY);
+        console.warn(`[assistant] gemini fallback (${id}): ${aiFallbackReason}`);
+      }
+    }
+
     res.json({
       ok: true,
       shopId: id,
       version: GATEWAY_VERSION,
+      aiEnabled,
+      source,
+      ...(model ? { model } : {}),
+      ...(aiFallbackReason ? { aiFallbackReason } : {}),
       intent: reply.intent,
       lang: reply.lang,
       customer: reply.customer,
       orders: Array.isArray(reply.orders) ? reply.orders.slice(0, maxOrders) : [],
       summary: reply.summary,
       deepLink: reply.deepLink,
-      spokenText: reply.spokenText,
+      spokenText,
     });
   });
 
