@@ -1,0 +1,7 @@
+node_modules
+.env
+sessions
+data
+*.log
+start-persistent.ps1
+test.js
