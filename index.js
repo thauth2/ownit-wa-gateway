@@ -198,6 +198,9 @@ const ASSISTANT_STOP_WORDS = new Set([
   'aaguthu', 'aagiducha', 'nilamai', 'intha', 'indha', 'antha', 'andha', 'cutting', 'stitching',
   'ironing', 'trial', 'aari', 'maggam', 'printing', 'designing', 'lamination', 'binding', 'draft',
   'own', 'it', 'app', 'customer', 'help', 'hi', 'hello', 'vanakkam', 'sir', 'mam', 'madam', 'anna', 'akka',
+  'nisha', 'nisa', 'நிஷா', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష',
+  'ஹே', 'ஹலோ', 'வணக்கம்', 'நமஸ்தே', 'namaste', 'namaskaram', 'नमस्ते', 'नमस्कार', 'हे', 'हेलो',
+  'ഹേ', 'ഹലോ', 'നമസ്കാരം', 'നമസ്തേ', 'హే', 'హలో', 'నమస్తే', 'నమస్కారం',
 ]);
 
 const TAMIL_VOWELS = {
@@ -492,6 +495,9 @@ function stripForTts(s) {
 function fmtAmt(val, lang) {
   const n = Math.round(Number(val) || 0);
   if (lang === 'ta') return `${n} ரூபாய்`;
+  if (lang === 'hi') return `${n} रुपये`;
+  if (lang === 'ml') return `${n} രൂപ`;
+  if (lang === 'te') return `${n} రూపాయలు`;
   return `${n} rupees`;
 }
 
@@ -530,8 +536,8 @@ function extractCustomerQueryCandidates(rawQuery) {
     const stripped = stripTanglishSuffix(tok);
     const lowTrans = normName(stripped);
     if (ASSISTANT_STOP_WORDS.has(low) || ASSISTANT_STOP_WORDS.has(stripped) || ASSISTANT_STOP_WORDS.has(lowTrans)) continue;
-    // Skip Tamil intent words
-    if (/^(ஆர்டர்|நிலை|ரெடி|டெலிவரி|பாக்கி|நிலுவை|பேலன்ஸ்|விற்பனை|இன்றைய|இன்னைக்கு|நாளைக்கு|நாளை|செலவு|பில்|பில்லிங்|போடு|புதிய|புது|என்ன|எவ்வளவு|எல்லாம்|இருக்கு|கடை|நேரம்|விலை|ரேட்|தரணும்|கொடுக்கணும்|ஓவர்டியூ|ரிப்போர்ட்|வணக்கம்)$/u.test(stripped || tok)) {
+    // Skip Tamil intent & wake words
+    if (/^(ஆர்டர்|ஆர்டர்கள்|நிலை|நிலைய|ஸ்டேஜ்|ஸ்டேஜில்|ஸ்டேஜில|ஸ்டேஜின்|கட்டிங்|தையல்|தைக்க|முடிஞ்சுதா|எப்ப|எந்த|ரெடி|டெலிவரி|பாக்கி|நிலுவை|பேலன்ஸ்|விற்பனை|இன்றைய|இன்னைக்கு|நாளைக்கு|நாளை|செலவு|பில்|பில்லிங்|போடு|புதிய|புது|வந்திருக்கு|வந்துருக்கு|வந்துச்சா|என்ன|எவ்வளவு|எல்லாம்|இருக்கு|இருக்கா|கடை|நேரம்|விலை|ரேட்|தரணும்|கொடுக்கணும்|ஓவர்டியூ|ரிப்போர்ட்|வணக்கம்|நிஷா|ஹே|ஹலோ)$/u.test(stripped || tok)) {
       continue;
     }
     if (/^\d{1,5}$/.test(tok)) continue; // likely an amount like 350, not a customer name
@@ -722,8 +728,48 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
     ...overrides,
   });
 
+  // 0. Explicit Wake Call ("Nisha", "Hey Nisha", "நிஷா", "ஹே நிஷா", "வணக்கம் நிஷா", etc.)
+  const wakeNorm = query
+    .replace(/[?!.,;:()"'“”‘’।]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const wakeTokens = wakeNorm ? wakeNorm.split(' ').filter(Boolean) : [];
+  const WAKE_NAMES = new Set(['nisha', 'நிஷா', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష']);
+  const WAKE_PREFIXES = new Set([
+    'hey', 'hi', 'hii', 'hello', 'ok', 'okay', 'vanakkam', 'namaste', 'namaskaram',
+    'ஹே', 'ஹாய்', 'ஹலோ', 'வணக்கம்', 'நமஸ்தே',
+    'हे', 'हाय', 'हेलो', 'नमस्ते', 'नमस्कार',
+    'ഹേ', 'ഹായ്', 'ഹലോ', 'നമസ്കാരം', 'നമസ്തേ',
+    'హే', 'హాయ్', 'హలో', 'నమస్తే', 'నమస్కారం',
+  ]);
+  const WAKE_SUFFIXES = new Set(['ji', 'ma', 'amma', 'akka', 'da', 'जी', 'அம்மா', 'அக்கா', 'ഗാരു', 'గారు', 'అక్క']);
+  const hasWakeName = wakeTokens.some(t => WAKE_NAMES.has(t));
+  const isWakeOnly = hasWakeName && wakeTokens.every(t => WAKE_NAMES.has(t) || WAKE_PREFIXES.has(t) || WAKE_SUFFIXES.has(t));
+  if (isWakeOnly) {
+    let wakeText = '';
+    if (lang === 'ta') {
+      wakeText = 'வணக்கம்! நான் நிஷா. இன்றைய விற்பனை, புதிய ஆர்டர்கள், ஸ்டேஜ் விவரம், பாக்கி அல்லது புதிய பில் பற்றி கேளுங்கள்.';
+    } else if (lang === 'tanglish') {
+      wakeText = 'Vanakkam! Naan Nisha. Today sales, pudhu orders, stage details, balance illa new bill pathi kelunga.';
+    } else if (lang === 'hi') {
+      wakeText = 'नमस्ते! मैं निशा हूँ। आप आज की बिक्री, नए ऑर्डर, ऑर्डर स्टेज, बकाया या नए बिल के बारे में पूछ सकते हैं।';
+    } else if (lang === 'ml') {
+      wakeText = 'നമസ്കാരം! ഞാൻ നിഷയാണ്. ഇന്നത്തെ വിൽപ്പന, പുതിയ ഓർഡറുകൾ, ഓർഡർ സ്റ്റേജ്, ബാലൻസ്, അല്ലെങ്കിൽ പുതിയ ബിൽ എന്നിവയെക്കുറിച്ച് ചോദിക്കാം.';
+    } else if (lang === 'te') {
+      wakeText = 'నమస్తే! నేను నిషాను. ఈ రోజు సేల్స్, కొత్త ఆర్డర్లు, ఆర్డర్ స్టేజ్, బ్యాలెన్స్ లేదా కొత్త బిల్లు గురించి అడగండి.';
+    } else {
+      wakeText = 'Hello! I am Nisha. Ask me about today sales, new orders, order stages, pending balances, or a new bill.';
+    }
+    return baseResp({
+      intent: 'wake',
+      deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
+      spokenText: stripForTts(wakeText),
+    });
+  }
+
   // 1. New Billing Hint
-  const isNewBill = /\b(new\s+bill(ing)?|bill(ing)?\s+podu|walk\s*-?\s*in\s+bill|create\s+bill|make\s+bill|add\s+bill)\b|பில்\s*போடு|புதிய\s*பில்|புது\s*பில்|பில்லிங்\s*போடு/i.test(low);
+  const isNewBill = /\b(new\s+bill(ing)?|bill(ing)?\s+podu|walk\s*-?\s*in\s+bill|create\s+bill|make\s+bill|add\s+bill)\b|பில்\s*போடு|புதிய\s*பில்|புது\s*பில்|பில்லிங்\s*போடு|नया\s*बिल|बिल\s*बनाओ|बिल\s*बनाएं|बिल\s*डालो|പുതിയ\s*ബിൽ|പുതിയ\s*ബില്ലു|ബിൽ\s*ഇടൂ|ബിൽ\s*ഉണ്ടാക്കൂ|ബിൽ\s*ചെയ്യൂ|కొత్త\s*బిల్|బిల్\s*వెయ్యి|బిల్\s*వేయండి|బిల్\s*చేయండి/i.test(low);
   if (isNewBill) {
     const amtMatch = query.match(/\b(\d{2,6}(?:\.\d{1,2})?)\b/);
     const amt = amtMatch ? Number(amtMatch[1]) : 0;
@@ -737,6 +783,18 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
       spoken = custName
         ? `${custName} kku new bill ready ah irukku${amt > 0 ? `, amount ${fmtAmt(amt, lang)}` : ''}. App la open panni save pannunga.`
         : `New bill ready ah irukku${amt > 0 ? `, amount ${fmtAmt(amt, lang)}` : ''}. App la open panni save pannunga.`;
+    } else if (lang === 'hi') {
+      spoken = custName
+        ? `${custName} के लिए नया बिल तैयार है${amt > 0 ? `, राशि ${fmtAmt(amt, lang)}` : ''}। ऐप में खोलकर सेव करें।`
+        : `नया बिल तैयार है${amt > 0 ? `, राशि ${fmtAmt(amt, lang)}` : ''}। ऐप में खोलकर सेव करें।`;
+    } else if (lang === 'ml') {
+      spoken = custName
+        ? `${custName}-ന് പുതിയ ബിൽ തയ്യാറാണ്${amt > 0 ? `, തുക ${fmtAmt(amt, lang)}` : ''}. ആപ്പിൽ തുറന്ന് സേവ് ചെയ്യുക.`
+        : `പുതിയ ബിൽ തയ്യാറാണ്${amt > 0 ? `, തുക ${fmtAmt(amt, lang)}` : ''}. ആപ്പിൽ തുറന്ന് സേവ് ചെയ്യുക.`;
+    } else if (lang === 'te') {
+      spoken = custName
+        ? `${custName} కోసం కొత్త బిల్లు సిద్ధంగా ఉంది${amt > 0 ? `, మొత్తం ${fmtAmt(amt, lang)}` : ''}. యాప్‌లో ఓపెన్ చేసి సేవ్ చేయండి.`
+        : `కొత్త బిల్లు సిద్ధంగా ఉంది${amt > 0 ? `, మొత్తం ${fmtAmt(amt, lang)}` : ''}. యాప్‌లో ఓపెన్ చేసి సేవ్ చేయండి.`;
     } else {
       spoken = custName
         ? `Ready to create a new bill for ${custName}${amt > 0 ? ` of ${fmtAmt(amt, lang)}` : ''}. Open Own It to confirm and save.`
@@ -751,13 +809,15 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
   }
 
   // Intent keyword detectors
-  const hasBalanceWord = /\b(balance|due|paakki|paaki|baaki|baki|pending\s+amount|tharanum|amount\s+due|payment\s+due)\b|பாக்கி|நிலுவை|பேலன்ஸ்|தரணும்|கொடுக்கணும்/i.test(low);
-  const hasStageWord = /\b(stage|stages|entha\s+stage|enna\s+stage|nilamai|cutting|stitching|aari|maggam|trial|ironing|printing|designing|lamination|mudinchutha|mudinjutha|mudinjiducha|eppo\s+ready)\b|ஸ்டேஜ்|நிலைய|கட்டிங்|தையல்|தைக்க|முடிஞ்சுதா|எப்ப\s*ரெடி/i.test(low);
-  const hasNewOrdersWord = /\b(new\s+orders?|puthu\s+orders?|latest\s+orders?|recent\s+orders?|vanthuruku|vanthiruku|vandhiruku|vandhuruku|vanthuchu|intha\s+order|indha\s+order)\b|புதிய\s*ஆர்டர்|புது\s*ஆர்டர்|வந்திருக்கு|வந்துருக்கு/i.test(low);
-  const hasOrderWord = /\b(orders?|status|ready|deliver(?:y|ies)|stitching|cutting|trial|ironing|printing|designing|enna\s+order|irukku|iruka|irukka)\b|ஆர்டர்|நிலை|ரெடி|டெலிவரி/i.test(low) || hasStageWord || hasNewOrdersWord;
-  const hasSummaryScope = /\b(today|innikki|inaikku|sales?|revenue|income|expenses?|selavu|tomorrow|naalaikku|naalai|overdue|late|summary|report|cash|upi|total|overall|all)\b|இன்றைய|இன்னைக்கு|விற்பனை|செலவு|நாளைக்கு|நாளை|ஓவர்டியூ|ரிப்போர்ட்|மொத்தம்/i.test(low);
-  const hasPendingOrdersWord = /\bpending\s+orders?\b/i.test(low);
-  const hasShopInfoWord = /\b(open|close|timing|timings|hours|rates?|price|cost|charges?|fees?)\b|நேரம்|திறந்த|கடை|விலை|ரேட்|கட்டணம்/i.test(low);
+  const hasBalanceWord = /\b(balance|due|paakki|paaki|baaki|baki|pending\s+amount|tharanum|amount\s+due|payment\s+due)\b|பாக்கி|நிலுவை|பேலன்ஸ்|தரணும்|கொடுக்கணும்|बकाया|बाकी|बैलेंस|देना\s*है|लेना\s*है|उधार|ബാലൻസ്|ബാക്കി|കുടിശ്ശിക|തരാനുള്ള|బ్యాలెన్స్|బాకీ|బకాయి|ఇవ్వాల్సిన/i.test(low);
+  const hasStageWord = /\b(stage|stages|entha\s+stage|enna\s+stage|nilamai|cutting|stitching|aari|maggam|trial|ironing|printing|designing|lamination|mudinchutha|mudinjutha|mudinjiducha|eppo\s+ready)\b|ஸ்டேஜ|நிலைய|கட்டிங்|தையல்|தைக்க|முடிஞ்சுதா|எப்ப\s*ரெடி|स्टेज|स्थिति|कटिंग|सिलाई|आरी|मग्गम|ट्रायल|आयरनिंग|प्रेसिंग|प्रिंटिंग|कब\s*तैयार|कहां\s*तक|സ്റ്റേജ|നില|അവസ്ഥ|കട്ടിംഗ്|തയ്യൽ|ആരി|ട്രയൽ|അയേണിംഗ്|പ്രിന്റിംഗ്|എപ്പോൾ\s*റെഡി|స్టేజ|స్థితి|కటింగ్|కుట్టు|టైలరింగ్|ఆరి|మగ్గం|ట్రయల్|ఐరనింగ్|ప్రింటింగ్|ఎప్పుడు\s*రెడీ/i.test(low);
+  const hasNewOrdersWord = /\b(new\s+orders?|puthu\s+orders?|latest\s+orders?|recent\s+orders?|vanthuruku|vanthiruku|vandhiruku|vandhuruku|vanthuchu|intha\s+order|indha\s+order)\b|புதிய\s*ஆர்டர்|புது\s*ஆர்டர்|வந்திருக்கு|வந்துருக்கு|नए\s*ऑर्डर|नया\s*ऑर्डर|ताज़ा\s*ऑर्डर|हाल\s*के\s*ऑर्डर|ऑर्डर\s*आए|ऑर्डर\s*आया|പുതിയ\s*ഓർഡ(?:ർ|റുകൾ)|വന്നിട്ടുള്ള\s*ഓർഡ(?:ർ|റുകൾ)|വന്ന\s*ഓർഡ(?:ർ|റുകൾ)|కొత్త\s*ఆర్డర్|కొత్త\s*ఆర్డర్లు|వచ్చిన\s*ఆర్డర్|తాజా\s*ఆర్డర్/i.test(low);
+  const hasOrderWord = /\b(orders?|status|ready|deliver(?:y|ies)|stitching|cutting|trial|ironing|printing|designing|enna\s+order|irukku|iruka|irukka)\b|ஆர்டர்|நிலை|ரெடி|டெலிவரி|ऑर्डर|स्टेटस|रेडी|तैयार|डिलीवरी|ഓർഡ(?:ർ|റുകൾ)|സ്റ്റാറ്റസ്|റെഡി|തയ്യാർ|ഡെലിവറി|ఆర్డర్|స్టేటస్|రెడీ|సిద్ధం|డెలివరీ/i.test(low) || hasStageWord || hasNewOrdersWord;
+  const hasTodayWord = /\b(today|innikki|inaikku)\b|இன்றைய|இன்னைக்கு|आज|ഇന്ന്|ഇന്നത്തെ|ఈ\s*రోజు|ఈరోజు/i.test(low);
+  const hasSummaryMetric = /\b(sales?|revenue|income|expenses?|selavu|tomorrow|naalaikku|naalai|nale|overdue|late|summary|report|cash|upi|total|overall|all)\b|விற்பனை|செலவு|நாளைக்கு|நாளை|ஓவர்டியூ|ரிப்போர்ட்|மொத்தம்|बिक्री|सेल|कमाई|खर्च|खर्चा|कल|ओवरड्यू|देरी|सारांश|रिपोर्ट|कैश|यूपीआई|कुल|വിൽപ്പന|ചെലവ്|നാളെ|നാളത്തെ|ഓവർഡ്യൂ|വൈകിയ|റിപ്പോർട്ട്|ആകെ|సేల్స్|అమ్మకాలు|ఖర్చు|రేపు|రేపటి|ఓవర్‌డ్యూ|ఓవర్డ్యూ|ఆలస్యం|రిపోర్ట్|మొత్తం/i.test(low);
+  const hasSummaryScope = hasTodayWord || hasSummaryMetric;
+  const hasPendingOrdersWord = /\bpending\s+orders?\b|நிலுவை\s*ஆர்டர்|पेंडिंग\s*ऑर्डर|बाकी\s*ऑर्डर|बकाया\s*ऑर्डर|പെൻഡിംഗ്\s*ഓർഡ(?:ർ|റുകൾ)|ബാക്കിയുള്ള\s*ഓർഡ(?:ർ|റുകൾ)|పెండింగ్\s*ఆర్డర్|బకాయి\s*ఆర్డర్/i.test(low);
+  const hasShopInfoWord = /\b(open|close|timing|timings|hours|rates?|price|cost|charges?|fees?)\b|நேரம்|திறந்த|கடை|விலை|ரேட்|கட்டணம்|दुकान|खुली|समय|रेट|कीमत|കട|തുറന്ന|സമയം|വില|റേറ്റ്|షాప్|తెరిచి|సమయం|రేటు|ధర/i.test(low);
 
   // 2. Customer Balance
   if (hasBalanceWord && (matchedCust || !hasSummaryScope)) {
@@ -772,10 +832,16 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
       if (due > 0) {
         if (lang === 'ta') spoken = `${matchedCust.name} க்கு ${fmtAmt(due, lang)} பாக்கி உள்ளது.`;
         else if (lang === 'tanglish') spoken = `${matchedCust.name} kku ${fmtAmt(due, lang)} balance irukku.`;
+        else if (lang === 'hi') spoken = `${matchedCust.name} का ${fmtAmt(due, lang)} बकाया है।`;
+        else if (lang === 'ml') spoken = `${matchedCust.name}-ന് ${fmtAmt(due, lang)} ബാലൻസ് ഉണ്ട്.`;
+        else if (lang === 'te') spoken = `${matchedCust.name} కి ${fmtAmt(due, lang)} బ్యాలెన్స్ ఉంది.`;
         else spoken = `${matchedCust.name} has a pending balance of ${fmtAmt(due, lang)}.`;
       } else {
         if (lang === 'ta') spoken = `${matchedCust.name} க்கு பாக்கி எதுவும் இல்லை.`;
         else if (lang === 'tanglish') spoken = `${matchedCust.name} kku balance ethuvum illai.`;
+        else if (lang === 'hi') spoken = `${matchedCust.name} का कोई बकाया नहीं है।`;
+        else if (lang === 'ml') spoken = `${matchedCust.name}-ന് ബാലൻസ് ഒന്നുമില്ല.`;
+        else if (lang === 'te') spoken = `${matchedCust.name} కి బ్యాలెన్స్ ఏమీ లేదు.`;
         else spoken = `${matchedCust.name} has no pending balance.`;
       }
       return baseResp({
@@ -792,7 +858,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         ? `மொத்த நிலுவை தொகை ${fmtAmt(summary.pendingTotal, lang)}, ${summary.pendingCount} ஆர்டர்கள் நிலுவையில் உள்ளன.`
         : lang === 'tanglish'
           ? `Total pending balance ${fmtAmt(summary.pendingTotal, lang)}, ${summary.pendingCount} orders pending la irukku.`
-          : `Total pending balance is ${fmtAmt(summary.pendingTotal, lang)} across ${summary.pendingCount} pending orders.`;
+          : lang === 'hi'
+            ? `कुल बकाया राशि ${fmtAmt(summary.pendingTotal, lang)} है, ${summary.pendingCount} ऑर्डर पेंडिंग हैं।`
+            : lang === 'ml'
+              ? `ആകെ ബാക്കി തുക ${fmtAmt(summary.pendingTotal, lang)} ആണ്, ${summary.pendingCount} ഓർഡറുകൾ പെൻഡിംഗിലാണ്.`
+              : lang === 'te'
+                ? `మొత్తం బకాయి ${fmtAmt(summary.pendingTotal, lang)}, ${summary.pendingCount} ఆర్డర్లు పెండింగ్‌లో ఉన్నాయి.`
+                : `Total pending balance is ${fmtAmt(summary.pendingTotal, lang)} across ${summary.pendingCount} pending orders.`;
       return baseResp({
         intent: 'today_summary',
         summary,
@@ -804,33 +876,53 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
       ? 'அந்த வாடிக்கையாளர் விவரம் கிடைக்கவில்லை. முழு பெயர் அல்லது போன் எண்ணை சொல்லவும்.'
       : lang === 'tanglish'
         ? 'Antha customer detail kidaikkalai. Full name illa phone number sollunga.'
-        : 'I could not find that customer. Please try the full name or phone number.';
+        : lang === 'hi'
+          ? 'वह ग्राहक विवरण नहीं मिला। कृपया पूरा नाम या फोन नंबर बताएं।'
+          : lang === 'ml'
+            ? 'ആ കസ്റ്റമർ വിവരം കണ്ടെത്താനായില്ല. മുഴുവൻ പേരോ ഫോൺ നമ്പറോ പറയുക.'
+            : lang === 'te'
+              ? 'ఆ కస్టమర్ వివరాలు దొరకలేదు. దయచేసి పూర్తి పేరు లేదా ఫోన్ నంబర్ చెప్పండి.'
+              : 'I could not find that customer. Please try the full name or phone number.';
     return baseResp({ intent: 'customer_balance', spokenText: stripForTts(notFound) });
   }
 
   // 3. Today Summary (sales / pending orders / tomorrow delivery / overdue / expense)
-  if ((hasSummaryScope || hasPendingOrdersWord) && !(matchedCust && hasOrderWord)) {
-    const wantsTomorrow = /\b(tomorrow|naalaikku|naalai|nale)\b|நாளைக்கு|நாளை/i.test(low);
-    const wantsOverdue = /\b(overdue|late)\b|ஓவர்டியூ/i.test(low);
-    const wantsPending = /\bpending\b|நிலுவை/i.test(low);
-    const wantsExp = /\b(expenses?|selavu)\b|செலவு/i.test(low);
+  const isOrderListQuery = (hasNewOrdersWord || hasStageWord) && !hasSummaryMetric && !hasPendingOrdersWord;
+  if ((hasSummaryScope || hasPendingOrdersWord) && !(matchedCust && hasOrderWord) && !isOrderListQuery) {
+    const wantsTomorrow = /\b(tomorrow|naalaikku|naalai|nale)\b|நாளைக்கு|நாளை|कल|നാളെ|നാളത്തെ|రేపు|రేపటి/i.test(low);
+    const wantsOverdue = /\b(overdue|late)\b|ஓவர்டியூ|ओवरड्यू|देरी|ഓവർഡ്യൂ|വൈകിയ|ఓవర్‌డ్యూ|ఓవర్డ్యూ|ఆలస్యం/i.test(low);
+    const wantsPending = /\bpending\b|நிலுவை|पेंडिंग|बकाया|बाकी|പെൻഡിംഗ്|കുടിശ്ശിക|ബാക്കി|పెండింగ్|బకాయి|బాకీ/i.test(low);
+    const wantsExp = /\b(expenses?|selavu)\b|செலவு|खर्च|खर्चा|ചെലവ്|ചെലവുകൾ|ఖర్చు|ఖర్చులు/i.test(low);
+    const hasSalesWord = /\bsales?\b|விற்பனை|बिक्री|सेल|വിൽപ്പന|సేల్స్|అమ్మకాలు/i.test(low);
     const parts = [];
 
-    if (wantsTomorrow && !/\bsales?\b/i.test(low)) {
+    if (wantsTomorrow && !hasSalesWord) {
       if (lang === 'ta') parts.push(`நாளை டெலிவரிக்கு ${summary.tomorrowCount} ஆர்டர்கள் உள்ளன`);
       else if (lang === 'tanglish') parts.push(`Naalaikku delivery kku ${summary.tomorrowCount} orders irukku`);
+      else if (lang === 'hi') parts.push(`कल डिलीवरी के लिए ${summary.tomorrowCount} ऑर्डर हैं`);
+      else if (lang === 'ml') parts.push(`നാളെ ഡെലിവറിക്ക് ${summary.tomorrowCount} ഓർഡറുകൾ ഉണ്ട്`);
+      else if (lang === 'te') parts.push(`రేపు డెలివరీకి ${summary.tomorrowCount} ఆర్డర్లు ఉన్నాయి`);
       else parts.push(`You have ${summary.tomorrowCount} deliveries due tomorrow`);
-    } else if (wantsOverdue && !/\bsales?\b/i.test(low)) {
+    } else if (wantsOverdue && !hasSalesWord) {
       if (lang === 'ta') parts.push(`தாமதமான ஆர்டர்கள் ${summary.overdueCount} உள்ளன`);
       else if (lang === 'tanglish') parts.push(`${summary.overdueCount} overdue orders irukku`);
+      else if (lang === 'hi') parts.push(`${summary.overdueCount} ओवरड्यू ऑर्डर हैं`);
+      else if (lang === 'ml') parts.push(`${summary.overdueCount} ഓവർഡ്യൂ ഓർഡറുകൾ ഉണ്ട്`);
+      else if (lang === 'te') parts.push(`${summary.overdueCount} ఓవర్‌డ్యూ ఆర్డర్లు ఉన్నాయి`);
       else parts.push(`You have ${summary.overdueCount} overdue orders`);
-    } else if (wantsPending && !/\bsales?\b/i.test(low)) {
+    } else if (wantsPending && !hasSalesWord) {
       if (lang === 'ta') parts.push(`${summary.pendingCount} ஆர்டர்கள் நிலுவையில் உள்ளன, மொத்த பாக்கி ${fmtAmt(summary.pendingTotal, lang)}`);
       else if (lang === 'tanglish') parts.push(`${summary.pendingCount} orders pending la irukku, total due ${fmtAmt(summary.pendingTotal, lang)}`);
+      else if (lang === 'hi') parts.push(`${summary.pendingCount} ऑर्डर पेंडिंग हैं, कुल बकाया ${fmtAmt(summary.pendingTotal, lang)}`);
+      else if (lang === 'ml') parts.push(`${summary.pendingCount} ഓർഡറുകൾ പെൻഡിംഗിലാണ്, ആകെ ബാക്കി ${fmtAmt(summary.pendingTotal, lang)}`);
+      else if (lang === 'te') parts.push(`${summary.pendingCount} ఆర్డర్లు పెండింగ్‌లో ఉన్నాయి, మొత్తం బకాయి ${fmtAmt(summary.pendingTotal, lang)}`);
       else parts.push(`You have ${summary.pendingCount} pending orders with ${fmtAmt(summary.pendingTotal, lang)} due`);
-    } else if (wantsExp && !/\bsales?\b/i.test(low)) {
+    } else if (wantsExp && !hasSalesWord) {
       if (lang === 'ta') parts.push(`இன்றைய செலவு ${fmtAmt(summary.todayExp, lang)}`);
       else if (lang === 'tanglish') parts.push(`Innikki selavu ${fmtAmt(summary.todayExp, lang)}`);
+      else if (lang === 'hi') parts.push(`आज का खर्च ${fmtAmt(summary.todayExp, lang)} है`);
+      else if (lang === 'ml') parts.push(`ഇന്നത്തെ ചെലവ് ${fmtAmt(summary.todayExp, lang)} ആണ്`);
+      else if (lang === 'te') parts.push(`ఈ రోజు ఖర్చు ${fmtAmt(summary.todayExp, lang)}`);
       else parts.push(`Today's expenses are ${fmtAmt(summary.todayExp, lang)}`);
     } else {
       if (lang === 'ta') {
@@ -845,6 +937,24 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         if (summary.pendingCount > 0) parts.push(`${summary.pendingCount} pending orders`);
         if (summary.tomorrowCount > 0) parts.push(`naalaikku ${summary.tomorrowCount} delivery`);
         if (summary.overdueCount > 0) parts.push(`${summary.overdueCount} overdue`);
+      } else if (lang === 'hi') {
+        parts.push(`आज की बिक्री ${fmtAmt(summary.todaySales, lang)} है`);
+        if (summary.todayExp > 0) parts.push(`खर्च ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`पेंडिंग ऑर्डर ${summary.pendingCount}`);
+        if (summary.tomorrowCount > 0) parts.push(`कल डिलीवरी ${summary.tomorrowCount}`);
+        if (summary.overdueCount > 0) parts.push(`ओवरड्यू ${summary.overdueCount}`);
+      } else if (lang === 'ml') {
+        parts.push(`ഇന്നത്തെ വിൽപ്പന ${fmtAmt(summary.todaySales, lang)} ആണ്`);
+        if (summary.todayExp > 0) parts.push(`ചെലവ് ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`പെൻഡിംഗ് ഓർഡറുകൾ ${summary.pendingCount}`);
+        if (summary.tomorrowCount > 0) parts.push(`നാളെ ഡെലിവറി ${summary.tomorrowCount}`);
+        if (summary.overdueCount > 0) parts.push(`ഓവർഡ്യൂ ${summary.overdueCount}`);
+      } else if (lang === 'te') {
+        parts.push(`ఈ రోజు సేల్స్ ${fmtAmt(summary.todaySales, lang)}`);
+        if (summary.todayExp > 0) parts.push(`ఖర్చు ${fmtAmt(summary.todayExp, lang)}`);
+        if (summary.pendingCount > 0) parts.push(`పెండింగ్ ఆర్డర్లు ${summary.pendingCount}`);
+        if (summary.tomorrowCount > 0) parts.push(`రేపు డెలివరీ ${summary.tomorrowCount}`);
+        if (summary.overdueCount > 0) parts.push(`ఓవర్‌డ్యూ ${summary.overdueCount}`);
       } else {
         parts.push(`Today's sales are ${fmtAmt(summary.todaySales, lang)}`);
         if (summary.todayExp > 0) parts.push(`expenses ${fmtAmt(summary.todayExp, lang)}`);
@@ -887,7 +997,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         const items = custOrders.map(o => {
           const g = String(o?.garment || 'Order').trim().slice(0, 40);
           const st = String(o?.status || 'Pending').trim().slice(0, 25);
-          const dt = o?.deliveryDate ? (lang === 'ta' ? `, டெலிவரி ${o.deliveryDate}` : `, delivery ${o.deliveryDate}`) : '';
+          const dt = o?.deliveryDate
+            ? (lang === 'ta' ? `, டெலிவரி ${o.deliveryDate}`
+              : lang === 'hi' ? `, डिलीवरी ${o.deliveryDate}`
+              : lang === 'ml' ? `, ഡെലിവറി ${o.deliveryDate}`
+              : lang === 'te' ? `, డెలివరీ ${o.deliveryDate}`
+              : `, delivery ${o.deliveryDate}`)
+            : '';
           return `${g} ${st}${dt}`;
         });
         if (lang === 'ta') {
@@ -896,6 +1012,15 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         } else if (lang === 'tanglish') {
           spoken = `${matchedCust.name} kku ${custOrders.length} order irukku: ${items.join('. ')}.`;
           if (bal > 0) spoken += ` Balance ${fmtAmt(bal, lang)}.`;
+        } else if (lang === 'hi') {
+          spoken = `${matchedCust.name} के ${custOrders.length} ऑर्डर हैं: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` बकाया ${fmtAmt(bal, lang)}.`;
+        } else if (lang === 'ml') {
+          spoken = `${matchedCust.name}-ന് ${custOrders.length} ഓർഡറുകൾ ഉണ്ട്: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` ബാലൻസ് ${fmtAmt(bal, lang)}.`;
+        } else if (lang === 'te') {
+          spoken = `${matchedCust.name} కి ${custOrders.length} ఆర్డర్లు ఉన్నాయి: ${items.join('. ')}.`;
+          if (bal > 0) spoken += ` బ్యాలెన్స్ ${fmtAmt(bal, lang)}.`;
         } else {
           spoken = `${matchedCust.name} has ${custOrders.length} ${custOrders.length === 1 ? 'order' : 'orders'}: ${items.join('. ')}.`;
           if (bal > 0) spoken += ` Balance due ${fmtAmt(bal, lang)}.`;
@@ -905,6 +1030,12 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
           spoken = `${matchedCust.name} க்கு தற்போது ஆர்டர் எதுவும் இல்லை.${bal > 0 ? ` பாக்கி ${fmtAmt(bal, lang)}.` : ''}`;
         } else if (lang === 'tanglish') {
           spoken = `${matchedCust.name} kku active order ethuvum illai.${bal > 0 ? ` Balance ${fmtAmt(bal, lang)}.` : ''}`;
+        } else if (lang === 'hi') {
+          spoken = `${matchedCust.name} का अभी कोई एक्टिव ऑर्डर नहीं है।${bal > 0 ? ` बकाया ${fmtAmt(bal, lang)} है।` : ''}`;
+        } else if (lang === 'ml') {
+          spoken = `${matchedCust.name}-ന് ഇപ്പോൾ ആക്ടീവ് ഓർഡറുകൾ ഒന്നുമില്ല.${bal > 0 ? ` ബാലൻസ് ${fmtAmt(bal, lang)} ഉണ്ട്.` : ''}`;
+        } else if (lang === 'te') {
+          spoken = `${matchedCust.name} కి ప్రస్తుతం యాక్టివ్ ఆర్డర్లు లేవు.${bal > 0 ? ` బ్యాలెన్స్ ${fmtAmt(bal, lang)} ఉంది.` : ''}`;
         } else {
           spoken = `${matchedCust.name} has no active orders right now.${bal > 0 ? ` Pending balance is ${fmtAmt(bal, lang)}.` : ''}`;
         }
@@ -923,10 +1054,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
       const st = String(o?.status || '').toLowerCase();
       return !st.includes('deliver') && !st.includes('cancel') && !st.includes('complete');
     });
-    const stageMatch = low.match(/\b(cutting|stitching|aari|maggam|trial|ironing|ready|pending|printing|designing|lamination|binding)\b|கட்டிங்|தையல்|தைக்க|ரெடி|பெண்டிங்/i);
+    const stageMatch = low.match(/\b(cutting|stitching|aari|maggam|trial|ironing|ready|pending|printing|designing|lamination|binding)\b|கட்டிங்|தையல்|தைக்க|ரெடி|பெண்டிங்|कटिंग|सिलाई|तैयार|रेडी|पेंडिंग|കട്ടിംഗ്|തയ്യൽ|റെഡി|തയ്യാർ|പെൻഡിംഗ്|కటింగ్|కుట్టు|రెడీ|సిద్ధం|పెండింగ్/i);
     const stageNormMap = {
       'கட்டிங்': 'cutting', 'தையல்': 'stitching', 'தைக்க': 'stitching',
       'ரெடி': 'ready', 'பெண்டிங்': 'pending',
+      'कटिंग': 'cutting', 'सिलाई': 'stitching', 'तैयार': 'ready', 'रेडी': 'ready', 'पेंडिंग': 'pending',
+      'കട്ടിംഗ്': 'cutting', 'തയ്യൽ': 'stitching', 'റെഡി': 'ready', 'തയ്യാർ': 'ready', 'പെൻഡിംഗ്': 'pending',
+      'కటింగ్': 'cutting', 'కుట్టు': 'stitching', 'రెడీ': 'ready', 'సిద్ధం': 'ready', 'పెండింగ్': 'pending',
     };
     const requestedStage = stageMatch ? (stageNormMap[stageMatch[0]] || stageMatch[0].toLowerCase()) : '';
 
@@ -939,11 +1073,23 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
           ? `${requestedStage} நிலையில் தற்போது ஆர்டர் இல்லை.`
           : lang === 'tanglish'
             ? `${requestedStage} stage la ippa order ethuvum illai.`
-            : `There are no orders in ${requestedStage} stage right now.`;
+            : lang === 'hi'
+              ? `${requestedStage} स्टेज में अभी कोई ऑर्डर नहीं है।`
+              : lang === 'ml'
+                ? `${requestedStage} സ്റ്റേജിൽ ഇപ്പോൾ ഓർഡറുകൾ ഒന്നുമില്ല.`
+                : lang === 'te'
+                  ? `${requestedStage} స్టేజ్‌లో ప్రస్తుతం ఆర్డర్లు లేవు.`
+                  : `There are no orders in ${requestedStage} stage right now.`;
       } else if (lang === 'ta') {
         spoken = `${requestedStage} நிலையில் ${stageOrders.length} ஆர்டர் உள்ளது: ${sample}.`;
       } else if (lang === 'tanglish') {
         spoken = `${requestedStage} stage la ${stageOrders.length} orders irukku: ${sample}.`;
+      } else if (lang === 'hi') {
+        spoken = `${requestedStage} स्टेज में ${stageOrders.length} ऑर्डर हैं: ${sample}.`;
+      } else if (lang === 'ml') {
+        spoken = `${requestedStage} സ്റ്റേജിൽ ${stageOrders.length} ഓർഡറുകൾ ഉണ്ട്: ${sample}.`;
+      } else if (lang === 'te') {
+        spoken = `${requestedStage} స్టేజ్‌లో ${stageOrders.length} ఆర్డర్లు ఉన్నాయి: ${sample}.`;
       } else {
         spoken = `There are ${stageOrders.length} orders in ${requestedStage} stage: ${sample}.`;
       }
@@ -962,7 +1108,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
           ? 'தற்போது புதிய அல்லது நிலுவை ஆர்டர்கள் இல்லை.'
           : lang === 'tanglish'
             ? 'Ippa pudhu illa pending orders ethuvum illai.'
-            : 'There are no new or active orders right now.';
+            : lang === 'hi'
+              ? 'अभी कोई नया या पेंडिंग ऑर्डर नहीं है।'
+              : lang === 'ml'
+                ? 'ഇപ്പോൾ പുതിയതോ പെൻഡിംഗിലോ ഉള്ള ഓർഡറുകൾ ഒന്നുമില്ല.'
+                : lang === 'te'
+                  ? 'ప్రస్తుతం కొత్త లేదా పెండింగ్ ఆర్డర్లు లేవు.'
+                  : 'There are no new or active orders right now.';
         return baseResp({
           intent: hasNewOrdersWord ? 'new_orders' : 'stage_orders',
           summary,
@@ -982,7 +1134,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
           ? `மொத்தம் ${activeOrders.length} ஆர்டர்கள் உள்ளன: ${stageSummary}.`
           : lang === 'tanglish'
             ? `Total ${activeOrders.length} active orders irukku: ${stageSummary}.`
-            : `You have ${activeOrders.length} active orders: ${stageSummary}.`;
+            : lang === 'hi'
+              ? `कुल ${activeOrders.length} एक्टिव ऑर्डर हैं: ${stageSummary}.`
+              : lang === 'ml'
+                ? `ആകെ ${activeOrders.length} ആക്ടീവ് ഓർഡറുകൾ ഉണ്ട്: ${stageSummary}.`
+                : lang === 'te'
+                  ? `మొత్తం ${activeOrders.length} యాక్టివ్ ఆర్డర్లు ఉన్నాయి: ${stageSummary}.`
+                  : `You have ${activeOrders.length} active orders: ${stageSummary}.`;
         return baseResp({
           intent: 'stage_orders',
           summary,
@@ -1001,7 +1159,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
         ? `${activeOrders.length} புதிய அல்லது நிலுவை ஆர்டர்கள் உள்ளன: ${listText}.`
         : lang === 'tanglish'
           ? `${activeOrders.length} pudhu illa active orders irukku: ${listText}.`
-          : `You have ${activeOrders.length} active orders: ${listText}.`;
+          : lang === 'hi'
+            ? `${activeOrders.length} नए या एक्टिव ऑर्डर हैं: ${listText}.`
+            : lang === 'ml'
+              ? `${activeOrders.length} പുതിയ അല്ലെങ്കിൽ ആക്ടീവ് ഓർഡറുകൾ ഉണ്ട്: ${listText}.`
+              : lang === 'te'
+                ? `${activeOrders.length} కొత్త లేదా యాక్టివ్ ఆర్డర్లు ఉన్నాయి: ${listText}.`
+                : `You have ${activeOrders.length} active orders: ${listText}.`;
       return baseResp({
         intent: 'new_orders',
         summary,
@@ -1015,7 +1179,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
       ? 'அந்த வாடிக்கையாளர் ஆர்டர் கிடைக்கவில்லை. முழு பெயர் அல்லது போன் எண்ணை சொல்லவும்.'
       : lang === 'tanglish'
         ? 'Antha customer order kidaikkalai. Full name illa phone number sollunga.'
-        : 'I could not find orders for that customer. Please try the full name or phone number.';
+        : lang === 'hi'
+          ? 'उस ग्राहक के ऑर्डर नहीं मिले। कृपया पूरा नाम या फोन नंबर बताएं।'
+          : lang === 'ml'
+            ? 'ആ കസ്റ്റമറുടെ ഓർഡറുകൾ കണ്ടെത്താനായില്ല. മുഴുവൻ പേരോ ഫോൺ നമ്പറോ പറയുക.'
+            : lang === 'te'
+              ? 'ఆ కస్టమర్ ఆర్డర్లు దొరకలేదు. దయచేసి పూర్తి పేరు లేదా ఫోన్ నంబర్ చెప్పండి.'
+              : 'I could not find orders for that customer. Please try the full name or phone number.';
     return baseResp({ intent: 'customer_orders', spokenText: stripForTts(notFound) });
   }
 
@@ -1024,7 +1194,13 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
     ? 'இன்றைய விற்பனை, நிலுவை ஆர்டர்கள், நாளை டெலிவரி, வாடிக்கையாளர் ஆர்டர் அல்லது புதிய பில் என்று கேட்கலாம்.'
     : lang === 'tanglish'
       ? 'Neenga today sales, pending orders, tomorrow delivery, customer order status, balance, illa new bill podu nu kekkalam.'
-      : 'You can ask for today sales, pending orders, tomorrow delivery, customer orders, customer balance, or say new bill to start billing.';
+      : lang === 'hi'
+        ? 'आप आज की बिक्री, पेंडिंग ऑर्डर, कल की डिलीवरी, ग्राहक के ऑर्डर, बकाया या नया बिल बनाने के बारे में पूछ सकते हैं।'
+        : lang === 'ml'
+          ? 'നിങ്ങൾക്ക് ഇന്നത്തെ വിൽപ്പന, പെൻഡിംഗ് ഓർഡറുകൾ, നാളത്തെ ഡെലിവറി, കസ്റ്റമർ ഓർഡർ, ബാലൻസ് അല്ലെങ്കിൽ പുതിയ ബിൽ എന്നിവയെക്കുറിച്ച് ചോദിക്കാം.'
+          : lang === 'te'
+            ? 'మీరు ఈ రోజు సేల్స్, పెండింగ్ ఆర్డర్లు, రేపటి డెలివరీ, కస్టమర్ ఆర్డర్లు, బ్యాలెన్స్ లేదా కొత్త బిల్లు గురించి అడగవచ్చు.'
+            : 'You can ask for today sales, pending orders, tomorrow delivery, customer orders, customer balance, or say new bill to start billing.';
   return baseResp({
     intent: 'help',
     deepLink: `ownit://voice?q=${encodeURIComponent(query)}`,
