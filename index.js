@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.1';
+const GATEWAY_VERSION = '2.8.2';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -211,7 +211,7 @@ const ASSISTANT_STOP_WORDS = new Set([
   'aaguthu', 'aagiducha', 'nilamai', 'intha', 'indha', 'antha', 'andha', 'cutting', 'stitching',
   'ironing', 'trial', 'aari', 'maggam', 'printing', 'designing', 'lamination', 'binding', 'draft',
   'own', 'it', 'app', 'customer', 'help', 'hi', 'hello', 'vanakkam', 'sir', 'mam', 'madam', 'anna', 'akka',
-  'nisha', 'nisa', 'நிஷா', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష',
+  'nisha', 'nisa', 'lisha', 'meesha', 'neesha', 'நிஷா', 'நீஷா', 'நிசா', 'நிஷ', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష',
   'ஹே', 'ஹலோ', 'வணக்கம்', 'நமஸ்தே', 'namaste', 'namaskaram', 'नमस्ते', 'नमस्कार', 'हे', 'हेलो',
   'ഹേ', 'ഹലോ', 'നമസ്കാരം', 'നമസ്തേ', 'హే', 'హలో', 'నమస్తే', 'నమస్కారం',
 ]);
@@ -870,7 +870,7 @@ export function buildAssistantReply(rawQuery, shopData = {}, requestedLang = '',
     .trim()
     .toLowerCase();
   const wakeTokens = wakeNorm ? wakeNorm.split(' ').filter(Boolean) : [];
-  const WAKE_NAMES = new Set(['nisha', 'நிஷா', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష']);
+  const WAKE_NAMES = new Set(['nisha', 'nisa', 'lisha', 'meesha', 'neesha', 'நிஷா', 'நீஷா', 'நிசா', 'நிஷ', 'निशा', 'നിഷ', 'നിഷാ', 'నిషా', 'నిష']);
   const WAKE_PREFIXES = new Set([
     'hey', 'hi', 'hii', 'hello', 'ok', 'okay', 'vanakkam', 'namaste', 'namaskaram',
     'ஹே', 'ஹாய்', 'ஹலோ', 'வணக்கம்', 'நமஸ்தே',
@@ -1592,7 +1592,9 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     ? rawCtx.stages
     : null;
 
-  const useClient = Boolean(clientSummary || (clientOrders && clientOrders.length > 0) || (clientBalances && clientBalances.length > 0));
+  const hasMeaningfulClientSummary = Boolean(clientSummary && Object.keys(clientSummary).length > 0);
+  const preferCloud = Boolean(hasClient && (rawCtx.useCloudData === true || rawCtx.source === 'native_wake'));
+  const useClient = !preferCloud && Boolean(hasMeaningfulClientSummary || (clientOrders && clientOrders.length > 0) || (clientBalances && clientBalances.length > 0));
   const hasCloud = Boolean(cloudOrders.length > 0 || cloudCustomers.length > 0 || fallbackData.summary);
 
   const shopNameRaw = (hasClient && rawCtx.shop) || fallbackData.summary?.shopName || cfg.shopName || 'Shop';
@@ -1614,7 +1616,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
   }));
 
   const stages = {};
-  if (clientStages && Object.keys(clientStages).length > 0) {
+  if (useClient && clientStages && Object.keys(clientStages).length > 0) {
     for (const [k, v] of Object.entries(clientStages).slice(0, MAX_AI_CONTEXT_STAGES)) {
       const sk = String(k || '').trim().slice(0, 30);
       if (sk && sk !== '__proto__' && sk !== 'constructor' && sk !== 'prototype') {
@@ -1645,7 +1647,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     }
   }
 
-  const rawSummary = clientSummary
+  const rawSummary = (useClient && hasMeaningfulClientSummary)
     ? {
         todaySales: safeMoney(clientSummary.todaySales),
         todayBills: safeCount(clientSummary.todayBills),
@@ -1754,6 +1756,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     ...(customerMemory.length ? { customerMemory } : {}),
     ...(otherBizSummary ? { otherBizSummary } : {}),
     dataSource: useClient ? 'client' : (hasCloud ? 'cloud' : 'empty'),
+    ...(!useClient && hasCloud && fallbackData.updatedAt ? { snapshotUpdatedAt: fallbackData.updatedAt } : {}),
   };
 }
 
@@ -1791,13 +1794,16 @@ export async function callGeminiBackend({
     ? 'The caller is STAFF. NEVER disclose sales totals, cash/UPI, expenses, profit, or customer balance amounts. Politely explain those are owner-only.'
     : 'The caller is the OWNER. If otherBizSummary is present and they ask for total/combined sales across both shops, give each shop and the combined total clearly.';
   const systemText =
-    `You are ${persona}, a warm, friendly, human-sounding voice assistant for ${context.shop || 'this shop'}. ` +
+    `You are ${persona}, a warm, intelligent, human-sounding voice assistant (like Gemini Live) for ${context.shop || 'this shop'}. ` +
+    'Lead directly with the answer in a friendly, natural tone — never say robotic filler like "As an AI" or "Based on the JSON snapshot". ' +
     'Answer strictly from the JSON shop snapshot below. Never invent orders, orderIds, prices, dates, or balances. ' +
     rbacRule + ' ' +
+    'User queries come from mobile voice STT (including screen-off Tamil/Tanglish speech) and may have slight mis-hearings or wake words (e.g. nisha, lisha, nisa, meesha); understand the intent naturally. ' +
     'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
     'If SHOP_DATA.customerMemory has preference notes for a matching customer, naturally recall and mention them when relevant. ' +
+    'When there is an overdue order or notable balance relevant to the question, mention it briefly and helpfully. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
-    `Write spokenText as 1 to 3 short, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, or emojis. ` +
+    `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
     'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
     '{"spokenText":"...","ttsText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
