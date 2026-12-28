@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.6.1';
+const GATEWAY_VERSION = '2.7.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -42,6 +42,18 @@ const DEFAULT_GEMINI_TIMEOUT_MS = 8500;
 const MAX_AI_CONTEXT_ORDERS = 50;
 const MAX_AI_CONTEXT_BALANCES = 40;
 const MAX_AI_CONTEXT_STAGES = 16;
+const MAX_AI_HISTORY_TURNS = 6;
+const MAX_INLINE_AUDIO_CHARS = 240;
+const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_ACTION_TYPES = new Set([
+  'none', 'prefill_bill', 'prefill_order', 'update_stage',
+  'add_expense', 'send_whatsapp', 'open_customer', 'open_page', 'show_summary',
+]);
+const ALLOWED_NAV_PAGES = new Set([
+  'dashboard', 'sales', 'walkin', 'customers', 'orders', 'todaywork',
+  'expenses', 'reports', 'products', 'settings', 'sizeguide',
+]);
+const OWNER_ONLY_ACTIONS = new Set(['send_whatsapp', 'add_expense']);
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -1270,11 +1282,183 @@ export function sanitizeAiError(rawMsg, apiKey = '') {
   return msg.slice(0, 180) || 'AI error';
 }
 
+export function sanitizeAssistantHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return [];
+  const out = [];
+  for (const item of rawHistory.slice(-MAX_AI_HISTORY_TURNS)) {
+    if (!item || typeof item !== 'object') continue;
+    const role = item.role === 'model' || item.role === 'assistant' ? 'model' : 'user';
+    const text = stripForTts(String(item.text || '')).slice(0, 240);
+    if (!text) continue;
+    out.push({ role, text });
+  }
+  return out;
+}
+
+export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner') {
+  const none = { type: 'none' };
+  if (!rawAction || typeof rawAction !== 'object' || Array.isArray(rawAction)) return none;
+  const type = String(rawAction.type || 'none').trim().toLowerCase();
+  if (!ALLOWED_ACTION_TYPES.has(type) || type === 'none') return none;
+  if (role !== 'owner' && OWNER_ONLY_ACTIONS.has(type)) return none;
+
+  const cleanStr = (v, max = 80) => String(v ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  const amount = safeMoney(rawAction.amount);
+  const customer = cleanStr(rawAction.customer, 60);
+  const item = cleanStr(rawAction.item, 60);
+  const newStage = cleanStr(rawAction.newStage || rawAction.stage, 28);
+  const deliveryDate = /^\d{4}-\d{2}-\d{2}$/.test(String(rawAction.deliveryDate || '').trim())
+    ? String(rawAction.deliveryDate).trim()
+    : '';
+  const message = cleanStr(rawAction.message, 320);
+  const pageRaw = cleanStr(rawAction.page, 24).toLowerCase();
+  const page = ALLOWED_NAV_PAGES.has(pageRaw) ? pageRaw : '';
+  const urgent = Boolean(rawAction.urgent);
+  const category = cleanStr(rawAction.category, 40);
+
+  // For stage updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
+  let orderId = cleanStr(rawAction.orderId, 48);
+  if (type === 'update_stage') {
+    const orders = Array.isArray(context.activeOrders) ? context.activeOrders : [];
+    if (orderId) {
+      const exists = orders.some(o => o && String(o.orderId || '').trim() === orderId);
+      if (!exists) orderId = '';
+    }
+    if (!orderId && !customer) return none;
+    if (!newStage) return none;
+  }
+  if (type === 'add_expense' && !(amount > 0)) return none;
+  if (type === 'open_page' && !page) return none;
+  if (type === 'open_customer' && !customer) return none;
+
+  return {
+    type,
+    ...(orderId ? { orderId } : {}),
+    ...(customer ? { customer } : {}),
+    ...(item ? { item } : {}),
+    ...(newStage ? { newStage } : {}),
+    ...(amount > 0 ? { amount } : {}),
+    ...(deliveryDate ? { deliveryDate } : {}),
+    ...(category ? { category } : {}),
+    ...(message ? { message } : {}),
+    ...(page ? { page } : {}),
+    ...(urgent ? { urgent: true } : {}),
+  };
+}
+
+function sanitizeQuickReplies(rawReplies, lang = 'ta') {
+  if (Array.isArray(rawReplies)) {
+    const cleaned = rawReplies
+      .map(s => String(s || '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 42))
+      .filter(Boolean)
+      .slice(0, 3);
+    if (cleaned.length) return cleaned;
+  }
+  if (lang === 'en') return ['Pending orders', 'Today sales', 'New bill'];
+  if (lang === 'tanglish') return ['Pending orders', 'Innikki sales', 'New bill podu'];
+  if (lang === 'hi') return ['पेंडिंग ऑर्डर', 'आज की बिक्री', 'नया बिल'];
+  if (lang === 'ml') return ['പെൻഡിംഗ് ഓർഡർ', 'ഇന്നത്തെ വിൽപ്പന', 'പുതിയ ബിൽ'];
+  if (lang === 'te') return ['పెండింగ్ ఆర్డర్లు', 'ఈ రోజు సేల్స్', 'కొత్త బిల్'];
+  return ['பெண்டிங் ஆர்டர்', 'இன்றைய விற்பனை', 'புது பில்'];
+}
+
+function parseStructuredAiOutput(rawText, context = {}, role = 'owner', lang = 'ta') {
+  const txt = String(rawText || '').trim();
+  const fallback = () => ({
+    spokenText: stripForTts(txt),
+    action: { type: 'none' },
+    quickReplies: sanitizeQuickReplies(null, lang),
+  });
+  if (!txt) return fallback();
+  let jsonCandidate = txt;
+  const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) jsonCandidate = fenced[1].trim();
+  if (!jsonCandidate.startsWith('{')) return fallback();
+  try {
+    const parsed = JSON.parse(jsonCandidate);
+    const spoken = stripForTts(parsed?.spokenText || parsed?.reply || parsed?.text || '');
+    if (!spoken) return fallback();
+    return {
+      spokenText: spoken,
+      action: sanitizeAssistantAction(parsed?.action, context, role),
+      quickReplies: sanitizeQuickReplies(parsed?.quickReplies, lang),
+    };
+  } catch {
+    return fallback();
+  }
+}
+
+function buildRuleActionAndChips(reply, query, lang, role) {
+  const isOwner = role === 'owner';
+  const custName = reply?.customer?.name || '';
+  const firstOrd = Array.isArray(reply?.orders) && reply.orders[0] ? reply.orders[0] : null;
+  if (reply.intent === 'new_bill_hint') {
+    const amtMatch = String(query || '').match(/\b(\d{2,6}(?:\.\d{1,2})?)\b/);
+    return {
+      action: {
+        type: 'prefill_bill',
+        ...(custName ? { customer: custName } : {}),
+        ...(amtMatch ? { amount: safeMoney(amtMatch[1]) } : {}),
+      },
+      quickReplies: sanitizeQuickReplies(null, lang),
+    };
+  }
+  if (reply.intent === 'customer_orders' && custName) {
+    return {
+      action: { type: 'open_customer', customer: custName },
+      quickReplies: isOwner
+        ? (lang === 'en'
+            ? [`${custName} balance?`, 'WhatsApp reminder', 'New bill']
+            : [`${custName} balance evvalavu?`, 'WhatsApp reminder', 'New bill podu'])
+        : (lang === 'en'
+            ? ['Pending orders', 'Cutting orders', 'Ready orders']
+            : ['பெண்டிங் ஆர்டர்', 'கட்டிங் ஆர்டர்', 'ரெடி ஆர்டர்']),
+    };
+  }
+  if (reply.intent === 'customer_balance' && custName && isOwner) {
+    const bal = safeMoney(reply.customer?.balance);
+    return {
+      action: bal > 0
+        ? {
+            type: 'send_whatsapp',
+            customer: custName,
+            amount: bal,
+            message: `Hi ${custName}, gentle reminder: your pending balance is Rs.${Math.round(bal)}. Thank you!`,
+          }
+        : { type: 'open_customer', customer: custName },
+      quickReplies: lang === 'en'
+        ? [`${custName} orders?`, 'Open customer', 'Today sales']
+        : [`${custName} orders?`, 'New bill podu', 'Innikki sales'],
+    };
+  }
+  if (reply.intent === 'stage_orders' || reply.intent === 'new_orders') {
+    return {
+      action: firstOrd && firstOrd.orderId
+        ? { type: 'open_page', page: 'todaywork' }
+        : { type: 'open_page', page: 'todaywork' },
+      quickReplies: lang === 'en'
+        ? ['Ready orders', 'Tomorrow delivery', 'Overdue orders']
+        : ['ரெடி ஆர்டர்', 'நாளை டெலிவரி', 'ஓவர்டியூ'],
+    };
+  }
+  if (reply.intent === 'today_summary') {
+    return {
+      action: { type: 'open_page', page: isOwner ? 'reports' : 'todaywork' },
+      quickReplies: sanitizeQuickReplies(null, lang),
+    };
+  }
+  return {
+    action: { type: 'none' },
+    quickReplies: sanitizeQuickReplies(null, lang),
+  };
+}
+
 export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
   const hasClient = Boolean(rawCtx && typeof rawCtx === 'object' && !Array.isArray(rawCtx));
   const cloudOrders = Array.isArray(fallbackData.orders) ? fallbackData.orders : [];
   const cloudCustomers = Array.isArray(fallbackData.customers) ? fallbackData.customers : [];
   const cloudSummary = getSummarySnapshot(fallbackData);
+  const role = hasClient && String(rawCtx.role || '').trim().toLowerCase() === 'staff' ? 'staff' : 'owner';
 
   const clientOrders = hasClient && Array.isArray(rawCtx.activeOrders) ? rawCtx.activeOrders : null;
   const clientBalances = hasClient && Array.isArray(rawCtx.topPendingBalances) ? rawCtx.topPendingBalances : null;
@@ -1298,11 +1482,12 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     ? (hasClientOrders ? clientOrders : cloudOrders)
     : cloudOrders;
   const activeOrders = rawActiveOrders.slice(0, MAX_AI_CONTEXT_ORDERS).map(o => ({
+    ...(o?.orderId || o?.id ? { orderId: String(o.orderId || o.id).trim().slice(0, 48) } : {}),
     customer: String(o?.customer || o?.name || 'Customer').trim().slice(0, 40),
     item: String(o?.item || o?.garment || 'Order').trim().slice(0, 40),
     stage: String(o?.stage || o?.status || 'Pending').trim().slice(0, 24),
     delivery: String(o?.delivery || o?.deliveryDate || '').trim().slice(0, 12),
-    balance: safeMoney(o?.balance),
+    ...(role === 'owner' ? { balance: safeMoney(o?.balance) } : {}),
   }));
 
   const stages = {};
@@ -1322,20 +1507,22 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
   }
 
   let topPendingBalances = [];
-  if (useClient && hasClientBalances) {
-    topPendingBalances = clientBalances
-      .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
-      .filter(c => c.name && c.balance > 0)
-      .slice(0, MAX_AI_CONTEXT_BALANCES);
-  } else {
-    topPendingBalances = cloudCustomers
-      .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
-      .filter(c => c.name && c.balance > 0)
-      .sort((a, b) => b.balance - a.balance)
-      .slice(0, MAX_AI_CONTEXT_BALANCES);
+  if (role === 'owner') {
+    if (useClient && hasClientBalances) {
+      topPendingBalances = clientBalances
+        .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
+        .filter(c => c.name && c.balance > 0)
+        .slice(0, MAX_AI_CONTEXT_BALANCES);
+    } else {
+      topPendingBalances = cloudCustomers
+        .map(c => ({ name: String(c?.name || '').trim().slice(0, 40), balance: safeMoney(c?.balance) }))
+        .filter(c => c.name && c.balance > 0)
+        .sort((a, b) => b.balance - a.balance)
+        .slice(0, MAX_AI_CONTEXT_BALANCES);
+    }
   }
 
-  const summary = clientSummary
+  const rawSummary = clientSummary
     ? {
         todaySales: safeMoney(clientSummary.todaySales),
         todayBills: safeCount(clientSummary.todayBills),
@@ -1361,14 +1548,64 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
         overdue: safeCount(cloudSummary.overdueCount),
       };
 
+  const summary = role === 'owner'
+    ? rawSummary
+    : {
+        activeOrdersCount: rawSummary.activeOrdersCount,
+        dueToday: rawSummary.dueToday,
+        dueTomorrow: rawSummary.dueTomorrow,
+        overdue: rawSummary.overdue,
+      };
+
+  const catalogSample = hasClient && Array.isArray(rawCtx.catalogSample)
+    ? rawCtx.catalogSample.slice(0, 20).map(p => ({
+        name: String(p?.name || '').trim().slice(0, 40),
+        rate: safeMoney(p?.rate),
+      })).filter(p => p.name)
+    : [];
+
+  const uncollectedReady = hasClient && Array.isArray(rawCtx.uncollectedReady)
+    ? rawCtx.uncollectedReady.slice(0, 15).map(u => ({
+        ...(u?.orderId ? { orderId: String(u.orderId).trim().slice(0, 48) } : {}),
+        customer: String(u?.customer || '').trim().slice(0, 40),
+        item: String(u?.item || '').trim().slice(0, 40),
+        daysReady: safeCount(u?.daysReady),
+      })).filter(u => u.customer)
+    : [];
+
+  const eventPackages = hasClient && Array.isArray(rawCtx.eventPackages)
+    ? rawCtx.eventPackages.slice(0, 10).map(ev => ({
+        title: String(ev?.title || '').trim().slice(0, 50),
+        ready: safeCount(ev?.ready),
+        total: safeCount(ev?.total),
+        eventDate: String(ev?.eventDate || '').trim().slice(0, 12),
+      })).filter(ev => ev.title)
+    : [];
+
+  const otherBizSummary = (role === 'owner' && hasClient && rawCtx.otherBizSummary && typeof rawCtx.otherBizSummary === 'object' && !Array.isArray(rawCtx.otherBizSummary))
+    ? {
+        shop: String(rawCtx.otherBizSummary.shop || '').trim().slice(0, 60),
+        business: String(rawCtx.otherBizSummary.business || '').trim().slice(0, 20),
+        todaySales: safeMoney(rawCtx.otherBizSummary.todaySales),
+        todayBills: safeCount(rawCtx.otherBizSummary.todayBills),
+        activeOrdersCount: safeCount(rawCtx.otherBizSummary.activeOrdersCount),
+        pendingTotalDue: safeMoney(rawCtx.otherBizSummary.pendingTotalDue),
+      }
+    : null;
+
   return {
     shop: String(shopNameRaw).trim().slice(0, 80) || 'Shop',
     business: String(businessRaw).trim().slice(0, 20),
+    role,
     todayDate: String(todayDateRaw).trim().slice(0, 20),
     summary,
     stages,
     activeOrders,
     topPendingBalances,
+    ...(catalogSample.length ? { catalogSample } : {}),
+    ...(uncollectedReady.length ? { uncollectedReady } : {}),
+    ...(eventPackages.length ? { eventPackages } : {}),
+    ...(otherBizSummary ? { otherBizSummary } : {}),
     dataSource: useClient ? 'client' : (hasCloud ? 'cloud' : 'empty'),
   };
 }
@@ -1378,6 +1615,7 @@ export async function callGeminiBackend({
   lang = '',
   assistantName = '',
   context = {},
+  history = [],
   apiKey = '',
   models = DEFAULT_GEMINI_MODELS,
   fetchImpl = globalThis.fetch,
@@ -1387,6 +1625,7 @@ export async function callGeminiBackend({
   if (!key) throw new Error('Gemini API key not configured');
   if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
 
+  const role = context.role === 'staff' ? 'staff' : 'owner';
   const reqLang = String(lang || '').trim().toLowerCase();
   const safeLang = detectAssistantLang(query, reqLang);
   const langNames = {
@@ -1401,19 +1640,33 @@ export async function callGeminiBackend({
   const langInstruction = reqLang === 'auto'
     ? 'the exact same language the user spoke or typed (Tamil, Tanglish, English, Hindi, Malayalam, or Telugu — default to Tamil if unsure)'
     : (langNames[safeLang] || langNames.ta);
+  const rbacRule = role === 'staff'
+    ? 'The caller is STAFF. NEVER disclose sales totals, cash/UPI, expenses, profit, or customer balance amounts. Politely explain those are owner-only.'
+    : 'The caller is the OWNER. If otherBizSummary is present and they ask for total/combined sales across both shops, give each shop and the combined total clearly.';
   const systemText =
     `You are ${persona}, a warm, friendly, human-sounding voice assistant for ${context.shop || 'this shop'}. ` +
-    'Answer strictly from the JSON shop snapshot below. Never invent orders, prices, dates, or balances. ' +
+    'Answer strictly from the JSON shop snapshot below. Never invent orders, orderIds, prices, dates, or balances. ' +
+    rbacRule + ' ' +
     'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
-    `Reply in 1 to 3 short, natural spoken sentences in ${langInstruction}. ` +
-    'Do NOT use markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly like a real human.\n\n' +
+    `Write spokenText as 1 to 3 short, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly. ` +
+    'Return ONLY valid JSON with keys: ' +
+    '{"spokenText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
+    'For update_stage, copy exact orderId from SHOP_DATA.activeOrders. Use action.type="none" for pure Q&A.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
+
+  const cleanHistory = sanitizeAssistantHistory(history);
+  const contents = cleanHistory.map(h => ({ role: h.role, parts: [{ text: h.text }] }));
+  contents.push({ role: 'user', parts: [{ text: String(query || '').trim().slice(0, MAX_ASSISTANT_QUERY_LEN) }] });
 
   const baseBody = {
     systemInstruction: { parts: [{ text: systemText }] },
-    contents: [{ role: 'user', parts: [{ text: String(query || '').trim().slice(0, MAX_ASSISTANT_QUERY_LEN) }] }],
-    generationConfig: { temperature: 0.2, maxOutputTokens: 260 },
+    contents,
+    generationConfig: {
+      temperature: 0.2,
+      maxOutputTokens: 380,
+      responseMimeType: 'application/json',
+    },
   };
 
   const modelList = Array.isArray(models) && models.length ? models : DEFAULT_GEMINI_MODELS;
@@ -1460,21 +1713,28 @@ export async function callGeminiBackend({
         const isRetryableModelErr = resp.status === 404
           || resp.status === 429
           || resp.status >= 500
-          || (resp.status === 400 && /model|not found|not supported|deprecated/i.test(errMsg));
+          || (resp.status === 400 && /model|not found|not supported|deprecated|mime/i.test(errMsg));
         if (isRetryableModelErr && idx + 1 < modelList.length) continue;
         const fatalErr = new Error(errMsg);
         fatalErr.fatal = true;
         throw fatalErr;
       }
 
-      const txt = extractGeminiText(j);
-      if (!txt) {
+      const rawOut = extractGeminiText(j);
+      if (!rawOut) {
         const reason = j?.candidates?.[0]?.finishReason || 'empty';
         lastErr = `Empty response from Gemini (${reason})`;
         if (idx + 1 < modelList.length) continue;
         throw new Error(lastErr);
       }
-      return { ok: true, text: stripForTts(txt), model };
+      const parsed = parseStructuredAiOutput(rawOut, context, role, safeLang);
+      return {
+        ok: true,
+        text: parsed.spokenText,
+        action: parsed.action,
+        quickReplies: parsed.quickReplies,
+        model,
+      };
     } catch (err) {
       const msg = err?.name === 'AbortError'
         ? 'Gemini request timed out'
@@ -1489,6 +1749,101 @@ export async function callGeminiBackend({
     }
   }
   throw new Error(sanitizeAiError(lastErr, key));
+}
+
+export async function callGeminiVisionOrder({
+  imageBase64,
+  mimeType = 'image/jpeg',
+  lang = 'ta',
+  apiKey = '',
+  models = DEFAULT_GEMINI_MODELS,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 12000,
+} = {}) {
+  const key = String(apiKey || '').trim();
+  if (!key) throw new Error('Gemini API key not configured');
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(cleanMime)) {
+    throw new Error('Unsupported image MIME type');
+  }
+  const b64 = String(imageBase64 || '').replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
+  if (!b64) throw new Error('Empty image');
+  const estBytes = Math.floor((b64.length * 3) / 4);
+  if (estBytes > MAX_VISION_IMAGE_BYTES) throw new Error('Image exceeds 2MB limit');
+
+  const prompt =
+    'Read this tailoring or printing order slip / design note carefully. ' +
+    'Extract only what is visibly written (never invent). ' +
+    'Return ONLY valid JSON: {"customerName":"","phone":"","item":"","quotedAmount":0,"deliveryDate":"YYYY-MM-DD","urgent":false,"notes":"","spokenSummary":""}. ' +
+    `Write spokenSummary in 1 short sentence in ${lang === 'en' ? 'English' : 'Tamil or Tanglish'}.`;
+
+  const modelList = Array.isArray(models) && models.length ? models : DEFAULT_GEMINI_MODELS;
+  const deadline = Date.now() + Math.max(400, Number(timeoutMs) || 12000);
+  let lastErr = 'Vision model unavailable';
+
+  for (const model of modelList) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 150) { lastErr = 'Vision request timed out'; break; }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), remaining) : null;
+    try {
+      const resp = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime, data: b64 } },
+            ],
+          }],
+          generationConfig: { temperature: 0.1, maxOutputTokens: 360, responseMimeType: 'application/json' },
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const j = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        const msg = sanitizeAiError(j?.error?.message || `HTTP ${resp.status}`, key);
+        lastErr = msg;
+        if (resp.status === 401 || resp.status === 403) throw Object.assign(new Error(msg), { fatal: true });
+        continue;
+      }
+      const txt = extractGeminiText(j);
+      if (!txt) continue;
+      let cleaned = txt;
+      const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      if (fenced && fenced[1]) cleaned = fenced[1].trim();
+      const parsed = JSON.parse(cleaned);
+      const draft = {
+        customerName: String(parsed?.customerName || '').trim().slice(0, 60),
+        phone: String(parsed?.phone || '').replace(/\D/g, '').slice(-10),
+        item: String(parsed?.item || '').trim().slice(0, 80),
+        quotedAmount: safeMoney(parsed?.quotedAmount),
+        deliveryDate: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed?.deliveryDate || '').trim()) ? String(parsed.deliveryDate).trim() : '',
+        urgent: Boolean(parsed?.urgent),
+        notes: String(parsed?.notes || '').trim().slice(0, 240),
+        spokenSummary: stripForTts(String(parsed?.spokenSummary || '')).slice(0, 200),
+      };
+      return { ok: true, draft, model };
+    } catch (err) {
+      lastErr = sanitizeAiError(err?.message || String(err), key);
+      if (err?.fatal) throw new Error(lastErr);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw new Error(sanitizeAiError(lastErr, key));
+}
+
+export async function prewarmTtsCache(apiKey = '', fetchImpl = globalThis.fetch) {
+  const phrases = [
+    { text: 'சொல்லுங்க?', lang: 'ta' },
+    { text: 'வணக்கம்! நான் நிஷா. சொல்லுங்க?', lang: 'ta' },
+    { text: 'Yes, tell me?', lang: 'en' },
+  ];
+  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 4000 })));
 }
 
 function vaultFilePriority(name) {
@@ -2735,32 +3090,35 @@ export function createGatewayApp(opts = {}) {
       : MAX_ASSISTANT_ORDERS;
     const reqLang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : '';
     const assistantName = typeof b.assistantName === 'string' ? b.assistantName.trim().slice(0, 32) : '';
+    const includeAudio = Boolean(b.includeAudio);
+    const history = sanitizeAssistantHistory(b.history);
     const cfg = getBotConfig(id);
     const data = botStore.data[id] || {};
     const useAI = b.useAI !== false;
     const aiCtx = sanitizeAssistantContext(b.context, data, cfg);
+    const role = aiCtx.role === 'staff' ? 'staff' : 'owner';
 
     // Prefer fresh live client context for rule-based fallback too; use cloud store when no client snapshot was sent
     const replyData = aiCtx.dataSource === 'client'
       ? {
           orders: aiCtx.activeOrders.map(o => ({
+            ...(o.orderId ? { orderId: o.orderId } : {}),
             name: o.customer,
             garment: o.item,
             status: o.stage,
             deliveryDate: o.delivery,
-            balance: o.balance,
+            balance: role === 'owner' ? safeMoney(o.balance) : 0,
           })),
-          customers: aiCtx.topPendingBalances.map(c => ({
-            name: c.name,
-            balance: c.balance,
-          })),
+          customers: role === 'owner'
+            ? aiCtx.topPendingBalances.map(c => ({ name: c.name, balance: c.balance }))
+            : [],
           summary: {
-            todaySales: aiCtx.summary.todaySales,
-            todayBills: aiCtx.summary.todayBills,
-            todayExp: aiCtx.summary.todayExpense,
-            todayCash: aiCtx.summary.todayCash,
-            todayUpi: aiCtx.summary.todayUpi,
-            pendingTotal: aiCtx.summary.pendingTotalDue,
+            todaySales: role === 'owner' ? safeMoney(aiCtx.summary.todaySales) : 0,
+            todayBills: role === 'owner' ? safeCount(aiCtx.summary.todayBills) : 0,
+            todayExp: role === 'owner' ? safeMoney(aiCtx.summary.todayExpense) : 0,
+            todayCash: role === 'owner' ? safeMoney(aiCtx.summary.todayCash) : 0,
+            todayUpi: role === 'owner' ? safeMoney(aiCtx.summary.todayUpi) : 0,
+            pendingTotal: role === 'owner' ? safeMoney(aiCtx.summary.pendingTotalDue) : 0,
             pendingCount: aiCtx.summary.activeOrdersCount,
             dueToday: aiCtx.summary.dueToday,
             tomorrowCount: aiCtx.summary.dueTomorrow,
@@ -2772,10 +3130,19 @@ export function createGatewayApp(opts = {}) {
       : data;
 
     const reply = buildAssistantReply(query, replyData, reqLang, cfg);
+    const ruleExtras = buildRuleActionAndChips(reply, query, reply.lang, role);
     let source = 'rules';
     let model = null;
     let spokenText = reply.spokenText;
+    let action = sanitizeAssistantAction(ruleExtras.action, aiCtx, role);
+    let quickReplies = ruleExtras.quickReplies;
     let aiFallbackReason = null;
+
+    if (role === 'staff' && (reply.intent === 'today_summary' || reply.intent === 'customer_balance')) {
+      spokenText = reply.lang === 'en'
+        ? 'Sales totals and balances are visible to the owner only. You can ask about order stages and deliveries.'
+        : 'விற்பனை மற்றும் பாக்கி விவரங்கள் ஓனருக்கு மட்டுமே தெரியும். ஆர்டர் நிலை மற்றும் டெலிவரி பற்றி கேட்கலாம்.';
+    }
 
     if (aiEnabled && useAI) {
       try {
@@ -2784,6 +3151,7 @@ export function createGatewayApp(opts = {}) {
           lang: reqLang,
           assistantName,
           context: aiCtx,
+          history,
           apiKey: GEMINI_API_KEY,
           models: GEMINI_MODELS,
           fetchImpl: aiFetch,
@@ -2793,11 +3161,37 @@ export function createGatewayApp(opts = {}) {
           source = 'gemini';
           model = aiRes.model;
           spokenText = aiRes.text;
+          if (aiRes.action && aiRes.action.type !== 'none') {
+            action = sanitizeAssistantAction(aiRes.action, aiCtx, role);
+          }
+          if (Array.isArray(aiRes.quickReplies) && aiRes.quickReplies.length) {
+            quickReplies = aiRes.quickReplies;
+          }
         }
       } catch (err) {
         aiFallbackReason = sanitizeAiError(err?.message || String(err), GEMINI_API_KEY);
         console.warn(`[assistant] gemini fallback (${id}): ${aiFallbackReason}`);
       }
+    }
+
+    let inlineAudio = null;
+    if (includeAudio && spokenText && spokenText.length <= MAX_INLINE_AUDIO_CHARS) {
+      try {
+        const ttsOut = await synthesizeNaturalVoice({
+          text: spokenText,
+          lang: reqLang || reply.lang || 'ta',
+          apiKey: GEMINI_API_KEY,
+          fetchImpl: aiFetch,
+          timeoutMs: 3800,
+        });
+        if (ttsOut && ttsOut.buffer && ttsOut.buffer.length > 0 && ttsOut.buffer.length <= 260000) {
+          inlineAudio = {
+            audioBase64: ttsOut.buffer.toString('base64'),
+            audioContentType: ttsOut.contentType,
+            ttsProvider: ttsOut.provider,
+          };
+        }
+      } catch {}
     }
 
     res.json({
@@ -2806,16 +3200,47 @@ export function createGatewayApp(opts = {}) {
       version: GATEWAY_VERSION,
       aiEnabled,
       source,
+      role,
       ...(model ? { model } : {}),
       ...(aiFallbackReason ? { aiFallbackReason } : {}),
       intent: reply.intent,
       lang: reply.lang,
-      customer: reply.customer,
+      customer: role === 'owner' ? reply.customer : (reply.customer ? { name: reply.customer.name, phone: '', balance: 0 } : null),
       orders: Array.isArray(reply.orders) ? reply.orders.slice(0, maxOrders) : [],
-      summary: reply.summary,
+      summary: role === 'owner' ? reply.summary : null,
       deepLink: reply.deepLink,
       spokenText,
+      action,
+      quickReplies,
+      ...(inlineAudio || {}),
     });
+  });
+
+  // Vision Order Slip / Design Screenshot Scanner (stateless, zero server image retention)
+  app.post('/wa/:shopId/assistant/vision-order', requireAuth, assistantLimiter, async (req, res) => {
+    if (!aiEnabled) {
+      return res.status(503).json({ ok: false, error: 'Gemini AI not configured on server' });
+    }
+    try {
+      const b = req.body || {};
+      const imageBase64 = typeof b.imageBase64 === 'string' ? b.imageBase64 : '';
+      const mimeType = typeof b.mimeType === 'string' ? b.mimeType : 'image/jpeg';
+      const lang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : 'ta';
+      if (!imageBase64.trim()) return res.status(400).json({ ok: false, error: 'imageBase64 required' });
+      const out = await callGeminiVisionOrder({
+        imageBase64,
+        mimeType,
+        lang,
+        apiKey: GEMINI_API_KEY,
+        models: GEMINI_MODELS,
+        fetchImpl: aiFetch,
+        timeoutMs: 12000,
+      });
+      return res.json({ ok: true, version: GATEWAY_VERSION, draft: out.draft, model: out.model });
+    } catch (err) {
+      const safeMsg = sanitizeAiError(err?.message || String(err), GEMINI_API_KEY);
+      return res.status(400).json({ ok: false, error: safeMsg });
+    }
   });
 
   // Real Natural Human Voice TTS endpoint (Gemini Neural 'Aoede' -> Free Natural MP3 fallback)
@@ -3081,6 +3506,7 @@ if (isMain) {
       }
       gw.pruneStaleMessageCache().catch(() => {});
       gw.restoreSavedSessions();
+      prewarmTtsCache(resolveGeminiApiKey(process.env).key).catch(() => {});
       watchdogTimer = setInterval(() => gw.runWatchdogTick(), 30000);
       nightReportTimer = setInterval(() => {
         gw.runNightReportTick().catch(() => {});
