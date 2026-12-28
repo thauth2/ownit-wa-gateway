@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.0';
+const GATEWAY_VERSION = '2.8.1';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -366,10 +366,26 @@ function resolveGeminiApiKey(env = {}) {
   return { key: '', envName: '' };
 }
 
-function pcmToWavBuffer(pcmBuf, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
-  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-  const blockAlign = numChannels * (bitsPerSample / 8);
-  const dataSize = pcmBuf.length;
+export function pcmToWavBuffer(pcmBuf, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const safeRate = Number.isFinite(Number(sampleRate)) && Number(sampleRate) >= 8000 && Number(sampleRate) <= 96000
+    ? Math.round(Number(sampleRate))
+    : 24000;
+  const safeCh = Number.isFinite(Number(numChannels)) && Number(numChannels) >= 1 && Number(numChannels) <= 2
+    ? Math.round(Number(numChannels))
+    : 1;
+  const safeBits = (Number(bitsPerSample) === 8 || Number(bitsPerSample) === 24 || Number(bitsPerSample) === 32)
+    ? Number(bitsPerSample)
+    : 16;
+  const raw = Buffer.isBuffer(pcmBuf) ? pcmBuf : Buffer.from(pcmBuf || []);
+  // Guard against double-wrapping an already valid RIFF/WAVE buffer
+  if (raw.length >= 12 && raw.toString('ascii', 0, 4) === 'RIFF' && raw.toString('ascii', 8, 12) === 'WAVE') {
+    return raw;
+  }
+  const blockAlign = safeCh * (safeBits / 8);
+  const alignedLen = raw.length - (raw.length % blockAlign);
+  const pcmData = alignedLen === raw.length ? raw : raw.subarray(0, alignedLen);
+  const byteRate = safeRate * blockAlign;
+  const dataSize = pcmData.length;
   const header = Buffer.alloc(44);
   header.write('RIFF', 0);
   header.writeUInt32LE(36 + dataSize, 4);
@@ -377,14 +393,14 @@ function pcmToWavBuffer(pcmBuf, sampleRate = 24000, numChannels = 1, bitsPerSamp
   header.write('fmt ', 12);
   header.writeUInt32LE(16, 16);
   header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt16LE(safeCh, 22);
+  header.writeUInt32LE(safeRate, 24);
   header.writeUInt32LE(byteRate, 28);
   header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bitsPerSample, 34);
+  header.writeUInt16LE(safeBits, 34);
   header.write('data', 36);
   header.writeUInt32LE(dataSize, 40);
-  return Buffer.concat([header, pcmBuf]);
+  return Buffer.concat([header, pcmData]);
 }
 
 function chunkTtsText(text, maxLen = 170) {
@@ -450,7 +466,7 @@ export async function synthesizeNaturalVoice({
   const tl = gttsLangMap[detected] || 'ta';
   const key = String(apiKey || '').trim();
   const useGemFirst = Boolean(preferGemini && key);
-  const cacheKey = `${useGemFirst ? `gem:${safeVoice}` : 'mp3'}:${tl}:${cleanText}`;
+  const cacheKey = `${useGemFirst ? `gem:${safeVoice}` : 'mp3'}:${detected}:${cleanText}`;
   const cached = _ttsAudioCache.get(cacheKey);
   if (cached) {
     _ttsAudioCache.delete(cacheKey);
@@ -467,50 +483,82 @@ export async function synthesizeNaturalVoice({
     return out;
   };
 
-  // 1. Primary (when GEMINI_API_KEY is set): Gemini Neural Tamil Voice (fast Lite GA first, then 2.5 preview fallback)
+  // 1. Primary (when GEMINI_API_KEY is set): Gemini Neural Voice
+  //    - gemini-3.8-* models expect strictly a verbatim transcript in parts[0].text;
+  //      style instructions go in parts[0].speechMetadata.style (otherwise the prompt is read aloud!).
+  //    - legacy gemini-2.5-* preview TTS accepts inline style direction prefix.
   if (useGemFirst) {
-    const ttsPrompt = detected === 'tanglish'
-      ? `Say warmly and naturally in a friendly young Tamil woman female voice, speaking natural Tanglish (Tamil + English mix): ${cleanText}`
+    const styleDesc = detected === 'tanglish'
+      ? 'warm, friendly, conversational young Tamil woman speaking natural Tamil mixed with English shop words'
       : detected === 'ta'
-        ? `Say warmly and naturally in a friendly young Tamil woman female voice in Tamil: ${cleanText}`
-        : `Say warmly and clearly in a friendly female voice: ${cleanText}`;
+        ? 'warm, friendly, natural young Tamil woman speaking clear everyday Tamil'
+        : 'warm, clear, friendly young woman speaking naturally';
+    const hasTamilScript = /[\u0B80-\u0BFF]/.test(cleanText);
+    const ttsDeadline = Date.now() + Math.max(1500, Number(timeoutMs) || 15000);
     for (let mi = 0; mi < GEMINI_TTS_MODELS.length; mi++) {
+      const remainingMs = ttsDeadline - Date.now();
+      if (remainingMs <= 300) break;
       const ttsModel = GEMINI_TTS_MODELS[mi];
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      const gemLimitMs = mi === 0 ? Math.min(8000, timeoutMs) : Math.min(16000, timeoutMs);
-      const timer = controller ? setTimeout(() => controller.abort(), gemLimitMs) : null;
-      const t0 = Date.now();
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent`;
-        const resp = await fetchImpl(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: ttsPrompt }] }],
-            generationConfig: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: { prebuiltVoiceConfig: { voiceName: safeVoice } },
+      const isGemini38 = /^gemini-3\.8/i.test(ttsModel);
+      const gemLimitMs = mi === 0
+        ? Math.min(7500, remainingMs)
+        : Math.min(9000, remainingMs);
+      const buildPart = (includeMetadata) => {
+        if (isGemini38) {
+          return includeMetadata
+            ? { text: cleanText, speechMetadata: { style: styleDesc } }
+            : { text: cleanText };
+        }
+        const legacyPrefix = detected === 'ta'
+          ? 'Say warmly and naturally in Tamil: '
+          : detected === 'tanglish'
+            ? (hasTamilScript
+              ? 'Say warmly and naturally in everyday Tamil with English words: '
+              : 'Say warmly and naturally in a friendly Tamil woman accent: ')
+            : 'Say warmly and clearly in a friendly voice: ';
+        return { text: `${legacyPrefix}${cleanText}` };
+      };
+      const attemptTts = async (includeMetadata) => {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const attemptMs = Math.max(300, Math.min(gemLimitMs, ttsDeadline - Date.now()));
+        const timer = controller ? setTimeout(() => controller.abort(), attemptMs) : null;
+        const t0 = Date.now();
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent`;
+          const resp = await fetchImpl(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({
+              contents: [{ parts: [buildPart(includeMetadata)] }],
+              generationConfig: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: { prebuiltVoiceConfig: { voiceName: safeVoice } },
+                },
               },
-            },
-          }),
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-        if (resp.ok) {
-          const j = await resp.json();
-          const parts = j?.candidates?.[0]?.content?.parts || [];
-          const inline = parts.find(p => p?.inlineData?.data)?.inlineData;
-          if (inline?.data) {
-            const rawBuf = Buffer.from(inline.data, 'base64');
-            const mime = String(inline.mimeType || '').toLowerCase();
-            const out = (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg'))
-              ? { buffer: rawBuf, contentType: mime.split(';')[0], provider: `gemini-neural:${ttsModel}` }
-              : { buffer: pcmToWavBuffer(rawBuf, Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000), contentType: 'audio/wav', provider: `gemini-neural:${ttsModel}` };
-            console.log(`[tts] ok ${ttsModel} voice=${safeVoice} lang=${tl} bytes=${out.buffer.length} ms=${Date.now() - t0}`);
-            return saveCache(out);
+            }),
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (resp.ok) {
+            const j = await resp.json();
+            const parts = j?.candidates?.[0]?.content?.parts || [];
+            const inline = parts.find(p => p?.inlineData?.data)?.inlineData;
+            if (inline?.data) {
+              const rawBuf = Buffer.from(inline.data, 'base64');
+              const mime = String(inline.mimeType || '').toLowerCase();
+              const isRiffWav = rawBuf.length >= 12 && rawBuf.toString('ascii', 0, 4) === 'RIFF' && rawBuf.toString('ascii', 8, 12) === 'WAVE';
+              const isEncodedAudio = isRiffWav || mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg');
+              const parsedRate = Number((mime.match(/rate\s*=\s*(\d+)/i) || [])[1]) || 24000;
+              const parsedCh = Number((mime.match(/channels\s*=\s*(\d+)/i) || [])[1]) || 1;
+              const out = isEncodedAudio
+                ? { buffer: rawBuf, contentType: isRiffWav ? 'audio/wav' : mime.split(';')[0].trim(), provider: `gemini-neural:${ttsModel}` }
+                : { buffer: pcmToWavBuffer(rawBuf, parsedRate, parsedCh, 16), contentType: 'audio/wav', provider: `gemini-neural:${ttsModel}` };
+              console.log(`[tts] ok ${ttsModel} voice=${safeVoice} lang=${detected} mime=${mime || 'unknown'} bytes=${out.buffer.length} ms=${Date.now() - t0}`);
+              return { ok: true, out };
+            }
+            console.warn(`[tts] ${ttsModel} empty audio (lang=${detected}, len=${cleanText.length})`);
+            return { ok: false, status: 200, errSnippet: 'empty audio' };
           }
-          console.warn(`[tts] ${ttsModel} empty audio (lang=${tl}, len=${cleanText.length})`);
-        } else {
           let errSnippet = '';
           try {
             const ej = await resp.json();
@@ -518,14 +566,24 @@ export async function synthesizeNaturalVoice({
           } catch {
             errSnippet = `HTTP ${resp.status}`;
           }
-          console.warn(`[tts] ${ttsModel} failed (HTTP ${resp.status}, lang=${tl}, ms=${Date.now() - t0}): ${errSnippet}`);
-          if (resp.status === 401 || resp.status === 403) break;
+          console.warn(`[tts] ${ttsModel} failed (HTTP ${resp.status}, lang=${detected}, ms=${Date.now() - t0}): ${errSnippet}`);
+          return { ok: false, status: resp.status, errSnippet };
+        } catch (err) {
+          const msg = sanitizeAiError(err?.name === 'AbortError' ? `timeout after ${attemptMs}ms` : (err?.message || String(err)), key);
+          console.warn(`[tts] ${ttsModel} error (lang=${detected}, ms=${Date.now() - t0}): ${msg}`);
+          return { ok: false, status: 0, errSnippet: msg };
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-      } catch (err) {
-        const msg = sanitizeAiError(err?.name === 'AbortError' ? `timeout after ${gemLimitMs}ms` : (err?.message || String(err)), key);
-        console.warn(`[tts] ${ttsModel} error (lang=${tl}, ms=${Date.now() - t0}): ${msg}`);
-      } finally {
-        if (timer) clearTimeout(timer);
+      };
+
+      let res = await attemptTts(isGemini38);
+      if (res.ok) return saveCache(res.out);
+      if (res.status === 401 || res.status === 403) break;
+      // If Gemini 3.8 rejects speechMetadata on an older/regional endpoint, retry once with clean verbatim text only
+      if (isGemini38 && res.status === 400 && /speechMetadata|speech_metadata|unknown name|invalid json/i.test(res.errSnippet || '')) {
+        res = await attemptTts(false);
+        if (res.ok) return saveCache(res.out);
       }
     }
   }
@@ -1404,13 +1462,34 @@ function sanitizeQuickReplies(rawReplies, lang = 'ta') {
   return ['பெண்டிங் ஆர்டர்', 'இன்றைய விற்பனை', 'புது பில்'];
 }
 
-function parseStructuredAiOutput(rawText, context = {}, role = 'owner', lang = 'ta') {
+export function parseStructuredAiOutput(rawText, context = {}, role = 'owner', lang = 'ta') {
   const txt = String(rawText || '').trim();
-  const fallback = () => ({
-    spokenText: stripForTts(txt),
-    action: { type: 'none' },
-    quickReplies: sanitizeQuickReplies(null, lang),
-  });
+  const extractJsonStrField = (src, field) => {
+    const re = new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, 's');
+    const m = src.match(re);
+    if (!m) return '';
+    try { return JSON.parse(`"${m[1]}"`); } catch { return m[1]; }
+  };
+  const fallback = () => {
+    // Never leak raw truncated JSON braces to display or TTS
+    if (txt.startsWith('{') || /^```(?:json)?/i.test(txt)) {
+      const recovered = stripForTts(extractJsonStrField(txt, 'spokenText') || extractJsonStrField(txt, 'reply') || extractJsonStrField(txt, 'text'));
+      const recoveredTts = stripForTts(extractJsonStrField(txt, 'ttsText'));
+      if (recovered) {
+        return {
+          spokenText: recovered,
+          ...(recoveredTts ? { ttsText: recoveredTts.slice(0, 360) } : {}),
+          action: { type: 'none' },
+          quickReplies: sanitizeQuickReplies(null, lang),
+        };
+      }
+    }
+    return {
+      spokenText: stripForTts(txt),
+      action: { type: 'none' },
+      quickReplies: sanitizeQuickReplies(null, lang),
+    };
+  };
   if (!txt) return fallback();
   let jsonCandidate = txt;
   const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -1420,8 +1499,10 @@ function parseStructuredAiOutput(rawText, context = {}, role = 'owner', lang = '
     const parsed = JSON.parse(jsonCandidate);
     const spoken = stripForTts(parsed?.spokenText || parsed?.reply || parsed?.text || '');
     if (!spoken) return fallback();
+    const ttsText = stripForTts(parsed?.ttsText || '').slice(0, 360);
     return {
       spokenText: spoken,
+      ...(ttsText ? { ttsText } : {}),
       action: sanitizeAssistantAction(parsed?.action, context, role),
       quickReplies: sanitizeQuickReplies(parsed?.quickReplies, lang),
     };
@@ -1716,14 +1797,18 @@ export async function callGeminiBackend({
     'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
     'If SHOP_DATA.customerMemory has preference notes for a matching customer, naturally recall and mention them when relevant. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
-    `Write spokenText as 1 to 3 short, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly. ` +
+    `Write spokenText as 1 to 3 short, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, or emojis. ` +
+    'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
-    '{"spokenText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
+    '{"spokenText":"...","ttsText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
     'For update_stage, copy exact orderId from SHOP_DATA.activeOrders. Use action.type="none" for pure Q&A.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
 
   const cleanHistory = sanitizeAssistantHistory(history);
-  const contents = cleanHistory.map(h => ({ role: h.role, parts: [{ text: h.text }] }));
+  // Gemini multi-turn requires the conversation to begin with a user turn
+  const firstUserIdx = cleanHistory.findIndex(h => h.role === 'user');
+  const validHistory = firstUserIdx >= 0 ? cleanHistory.slice(firstUserIdx) : [];
+  const contents = validHistory.map(h => ({ role: h.role, parts: [{ text: h.text }] }));
   contents.push({ role: 'user', parts: [{ text: String(query || '').trim().slice(0, MAX_ASSISTANT_QUERY_LEN) }] });
 
   const baseBody = {
@@ -1731,7 +1816,7 @@ export async function callGeminiBackend({
     contents,
     generationConfig: {
       temperature: 0.2,
-      maxOutputTokens: 380,
+      maxOutputTokens: 640,
       responseMimeType: 'application/json',
     },
   };
@@ -1798,6 +1883,7 @@ export async function callGeminiBackend({
       return {
         ok: true,
         text: parsed.spokenText,
+        ...(parsed.ttsText ? { ttsText: parsed.ttsText } : {}),
         action: parsed.action,
         quickReplies: parsed.quickReplies,
         model,
@@ -3203,6 +3289,7 @@ export function createGatewayApp(opts = {}) {
     let source = 'rules';
     let model = null;
     let spokenText = reply.spokenText;
+    let ttsText = '';
     let action = sanitizeAssistantAction(ruleExtras.action, aiCtx, role);
     let quickReplies = ruleExtras.quickReplies;
     let aiFallbackReason = null;
@@ -3230,6 +3317,7 @@ export function createGatewayApp(opts = {}) {
           source = 'gemini';
           model = aiRes.model;
           spokenText = aiRes.text;
+          ttsText = aiRes.ttsText || '';
           if (aiRes.action && aiRes.action.type !== 'none') {
             action = sanitizeAssistantAction(aiRes.action, aiCtx, role);
           }
@@ -3244,16 +3332,20 @@ export function createGatewayApp(opts = {}) {
     }
 
     let inlineAudio = null;
-    if (includeAudio && spokenText && spokenText.length <= MAX_INLINE_AUDIO_CHARS) {
+    let ttsFallbackReason = null;
+    const textForTts = (ttsText && ttsText.length <= MAX_INLINE_AUDIO_CHARS)
+      ? ttsText
+      : spokenText;
+    if (includeAudio && textForTts && textForTts.length <= MAX_INLINE_AUDIO_CHARS) {
       try {
         const ttsOut = await synthesizeNaturalVoice({
-          text: spokenText,
+          text: textForTts,
           lang: reqLang || reply.lang || 'ta',
           voice: reqVoice,
           apiKey: GEMINI_API_KEY,
           preferGemini: true,
           fetchImpl: aiFetch,
-          timeoutMs: 12000,
+          timeoutMs: 8500,
         });
         if (ttsOut && ttsOut.buffer && ttsOut.buffer.length > 0 && ttsOut.buffer.length <= MAX_INLINE_AUDIO_BYTES) {
           inlineAudio = {
@@ -3261,8 +3353,14 @@ export function createGatewayApp(opts = {}) {
             audioContentType: ttsOut.contentType,
             ttsProvider: ttsOut.provider,
           };
+        } else if (ttsOut && ttsOut.buffer && ttsOut.buffer.length > MAX_INLINE_AUDIO_BYTES) {
+          ttsFallbackReason = `inline audio too large (${ttsOut.buffer.length} bytes)`;
+          console.warn(`[assistant] inline tts skipped (${id}): ${ttsFallbackReason}`);
         }
-      } catch {}
+      } catch (ttsErr) {
+        ttsFallbackReason = sanitizeAiError(ttsErr?.message || String(ttsErr), GEMINI_API_KEY);
+        console.warn(`[assistant] inline tts failed (${id}): ${ttsFallbackReason}`);
+      }
     }
 
     res.json({
@@ -3274,6 +3372,7 @@ export function createGatewayApp(opts = {}) {
       role,
       ...(model ? { model } : {}),
       ...(aiFallbackReason ? { aiFallbackReason } : {}),
+      ...(ttsFallbackReason ? { ttsFallbackReason } : {}),
       intent: reply.intent,
       lang: reply.lang,
       customer: role === 'owner' ? reply.customer : (reply.customer ? { name: reply.customer.name, phone: '', balance: 0 } : null),
@@ -3281,6 +3380,7 @@ export function createGatewayApp(opts = {}) {
       summary: role === 'owner' ? reply.summary : null,
       deepLink: reply.deepLink,
       spokenText,
+      ...(ttsText ? { ttsText } : {}),
       action,
       quickReplies,
       ...(inlineAudio || {}),
