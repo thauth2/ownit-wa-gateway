@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.2';
+const GATEWAY_VERSION = '2.8.3';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -447,6 +447,13 @@ export function normalizeTtsVoice(v) {
   return 'Aoede';
 }
 
+const _ttsRateLimitUntil = new Map();
+const TTS_RATE_LIMIT_COOLDOWN_MS = 45000;
+
+export function clearTtsCooldowns() {
+  _ttsRateLimitUntil.clear();
+}
+
 export async function synthesizeNaturalVoice({
   text,
   lang = 'tanglish',
@@ -499,6 +506,10 @@ export async function synthesizeNaturalVoice({
       const remainingMs = ttsDeadline - Date.now();
       if (remainingMs <= 300) break;
       const ttsModel = GEMINI_TTS_MODELS[mi];
+      if ((_ttsRateLimitUntil.get(ttsModel) || 0) > Date.now()) {
+        console.warn(`[tts] skipping ${ttsModel} (429 cooldown)`);
+        continue;
+      }
       const isGemini38 = /^gemini-3\.8/i.test(ttsModel);
       const gemLimitMs = mi === 0
         ? Math.min(7500, remainingMs)
@@ -578,7 +589,14 @@ export async function synthesizeNaturalVoice({
       };
 
       let res = await attemptTts(isGemini38);
-      if (res.ok) return saveCache(res.out);
+      if (res.ok) {
+        _ttsRateLimitUntil.delete(ttsModel);
+        return saveCache(res.out);
+      }
+      if (res.status === 429) {
+        _ttsRateLimitUntil.set(ttsModel, Date.now() + TTS_RATE_LIMIT_COOLDOWN_MS);
+        continue;
+      }
       if (res.status === 401 || res.status === 403) break;
       // If Gemini 3.8 rejects speechMetadata on an older/regional endpoint, retry once with clean verbatim text only
       if (isGemini38 && res.status === 400 && /speechMetadata|speech_metadata|unknown name|invalid json/i.test(res.errSnippet || '')) {
@@ -1997,12 +2015,16 @@ export async function callGeminiVisionOrder({
 }
 
 export async function prewarmTtsCache(apiKey = '', fetchImpl = globalThis.fetch) {
+  if (String(process.env.TTS_PREWARM || '1').trim() === '0') return;
   const phrases = [
-    { text: 'சொல்லுங்க?', lang: 'ta' },
     { text: 'வணக்கம்! நான் நிஷா. சொல்லுங்க?', lang: 'ta' },
-    { text: 'Yes, tell me?', lang: 'en' },
   ];
-  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 15000 })));
+  // Sequential single-phrase prewarm avoids triggering free-tier concurrent 429 bursts on startup
+  for (const p of phrases) {
+    try {
+      await synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 12000 });
+    } catch {}
+  }
 }
 
 function vaultFilePriority(name) {
