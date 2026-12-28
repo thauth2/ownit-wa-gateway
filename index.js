@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.7.3';
+const GATEWAY_VERSION = '2.8.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -423,9 +423,18 @@ const GEMINI_TTS_MODELS = [
   'gemini-2.5-flash-preview-tts',
 ];
 
+const ALLOWED_TTS_VOICES = new Set(['Aoede', 'Kore', 'Leda']);
+export function normalizeTtsVoice(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (s === 'kore') return 'Kore';
+  if (s === 'leda') return 'Leda';
+  return 'Aoede';
+}
+
 export async function synthesizeNaturalVoice({
   text,
-  lang = 'ta',
+  lang = 'tanglish',
+  voice = 'Aoede',
   apiKey = '',
   preferGemini = true,
   fetchImpl = globalThis.fetch,
@@ -435,12 +444,13 @@ export async function synthesizeNaturalVoice({
   if (!cleanText) throw new Error('text required');
   if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
 
+  const safeVoice = normalizeTtsVoice(voice);
   const detected = detectAssistantLang(cleanText, lang);
   const gttsLangMap = { ta: 'ta', tanglish: 'ta', en: 'en', hi: 'hi', ml: 'ml', te: 'te' };
   const tl = gttsLangMap[detected] || 'ta';
   const key = String(apiKey || '').trim();
   const useGemFirst = Boolean(preferGemini && key);
-  const cacheKey = `${useGemFirst ? 'gem' : 'mp3'}:${tl}:${cleanText}`;
+  const cacheKey = `${useGemFirst ? `gem:${safeVoice}` : 'mp3'}:${tl}:${cleanText}`;
   const cached = _ttsAudioCache.get(cacheKey);
   if (cached) {
     _ttsAudioCache.delete(cacheKey);
@@ -457,11 +467,13 @@ export async function synthesizeNaturalVoice({
     return out;
   };
 
-  // 1. Primary (when GEMINI_API_KEY is set): Gemini Neural Tamil Voice ('Aoede' — fast Lite GA first, then 2.5 preview fallback)
+  // 1. Primary (when GEMINI_API_KEY is set): Gemini Neural Tamil Voice (fast Lite GA first, then 2.5 preview fallback)
   if (useGemFirst) {
-    const ttsPrompt = detected === 'ta' || detected === 'tanglish'
-      ? `Say warmly and naturally in Tamil: ${cleanText}`
-      : `Say warmly and clearly: ${cleanText}`;
+    const ttsPrompt = detected === 'tanglish'
+      ? `Say warmly and naturally in a friendly young Tamil woman female voice, speaking natural Tanglish (Tamil + English mix): ${cleanText}`
+      : detected === 'ta'
+        ? `Say warmly and naturally in a friendly young Tamil woman female voice in Tamil: ${cleanText}`
+        : `Say warmly and clearly in a friendly female voice: ${cleanText}`;
     for (let mi = 0; mi < GEMINI_TTS_MODELS.length; mi++) {
       const ttsModel = GEMINI_TTS_MODELS[mi];
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -478,7 +490,7 @@ export async function synthesizeNaturalVoice({
             generationConfig: {
               responseModalities: ['AUDIO'],
               speechConfig: {
-                voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: safeVoice } },
               },
             },
           }),
@@ -494,7 +506,7 @@ export async function synthesizeNaturalVoice({
             const out = (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg'))
               ? { buffer: rawBuf, contentType: mime.split(';')[0], provider: `gemini-neural:${ttsModel}` }
               : { buffer: pcmToWavBuffer(rawBuf, Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000), contentType: 'audio/wav', provider: `gemini-neural:${ttsModel}` };
-            console.log(`[tts] ok ${ttsModel} lang=${tl} bytes=${out.buffer.length} ms=${Date.now() - t0}`);
+            console.log(`[tts] ok ${ttsModel} voice=${safeVoice} lang=${tl} bytes=${out.buffer.length} ms=${Date.now() - t0}`);
             return saveCache(out);
           }
           console.warn(`[tts] ${ttsModel} empty audio (lang=${tl}, len=${cleanText.length})`);
@@ -1623,6 +1635,29 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
       }
     : null;
 
+  const customerMemory = [];
+  if (hasClient && rawCtx.customerMemory) {
+    const cleanMemStr = (v, max) => String(v ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+    if (Array.isArray(rawCtx.customerMemory)) {
+      for (const item of rawCtx.customerMemory) {
+        if (customerMemory.length >= 20) break;
+        const name = cleanMemStr(item?.name, 40);
+        const note = cleanMemStr(item?.note, 160);
+        if (name && note && name !== '__proto__' && name !== 'constructor' && name !== 'prototype') {
+          customerMemory.push({ name, note });
+        }
+      }
+    } else if (typeof rawCtx.customerMemory === 'object') {
+      for (const [k, v] of Object.entries(rawCtx.customerMemory)) {
+        if (customerMemory.length >= 20) break;
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const name = cleanMemStr(k, 40);
+        const note = cleanMemStr(typeof v === 'string' ? v : v?.note, 160);
+        if (name && note) customerMemory.push({ name, note });
+      }
+    }
+  }
+
   return {
     shop: String(shopNameRaw).trim().slice(0, 80) || 'Shop',
     business: String(businessRaw).trim().slice(0, 20),
@@ -1635,6 +1670,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     ...(catalogSample.length ? { catalogSample } : {}),
     ...(uncollectedReady.length ? { uncollectedReady } : {}),
     ...(eventPackages.length ? { eventPackages } : {}),
+    ...(customerMemory.length ? { customerMemory } : {}),
     ...(otherBizSummary ? { otherBizSummary } : {}),
     dataSource: useClient ? 'client' : (hasCloud ? 'cloud' : 'empty'),
   };
@@ -1678,6 +1714,7 @@ export async function callGeminiBackend({
     'Answer strictly from the JSON shop snapshot below. Never invent orders, orderIds, prices, dates, or balances. ' +
     rbacRule + ' ' +
     'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
+    'If SHOP_DATA.customerMemory has preference notes for a matching customer, naturally recall and mention them when relevant. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
     `Write spokenText as 1 to 3 short, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, or emojis so Text-to-Speech reads cleanly. ` +
     'Return ONLY valid JSON with keys: ' +
@@ -3094,6 +3131,7 @@ export function createGatewayApp(opts = {}) {
       aiProvider: aiEnabled ? 'gemini' : 'rules',
       aiKeyEnvName: GEMINI_KEY_ENV_NAME || null,
       ttsAvailable: true,
+      ttsVoices: Array.from(ALLOWED_TTS_VOICES),
       aiModels: aiEnabled ? GEMINI_MODELS : [],
       ordersCount: Array.isArray(data.orders) ? data.orders.length : 0,
       customersCount: Array.isArray(data.customers) ? data.customers.length : 0,
@@ -3121,6 +3159,7 @@ export function createGatewayApp(opts = {}) {
     const reqLang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : '';
     const assistantName = typeof b.assistantName === 'string' ? b.assistantName.trim().slice(0, 32) : '';
     const includeAudio = Boolean(b.includeAudio);
+    const reqVoice = normalizeTtsVoice(b.voice);
     const history = sanitizeAssistantHistory(b.history);
     const cfg = getBotConfig(id);
     const data = botStore.data[id] || {};
@@ -3210,6 +3249,7 @@ export function createGatewayApp(opts = {}) {
         const ttsOut = await synthesizeNaturalVoice({
           text: spokenText,
           lang: reqLang || reply.lang || 'ta',
+          voice: reqVoice,
           apiKey: GEMINI_API_KEY,
           preferGemini: true,
           fetchImpl: aiFetch,
@@ -3282,9 +3322,11 @@ export function createGatewayApp(opts = {}) {
       if (!text) return res.status(400).json({ ok: false, error: 'text required' });
       if (text.length > 600) return res.status(400).json({ ok: false, error: 'text too long' });
       const lang = typeof b.lang === 'string' ? b.lang.trim().toLowerCase() : 'ta';
+      const voice = normalizeTtsVoice(b.voice);
       const audio = await synthesizeNaturalVoice({
         text,
         lang,
+        voice,
         apiKey: GEMINI_API_KEY,
         fetchImpl: aiFetch,
       });
