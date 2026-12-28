@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.7.2';
+const GATEWAY_VERSION = '2.7.3';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -418,13 +418,18 @@ function chunkTtsText(text, maxLen = 170) {
 const _ttsAudioCache = new Map();
 const MAX_TTS_CACHE_ENTRIES = 32;
 
+const GEMINI_TTS_MODELS = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-flash-preview-tts',
+];
+
 export async function synthesizeNaturalVoice({
   text,
   lang = 'ta',
   apiKey = '',
   preferGemini = true,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 11000,
+  timeoutMs = 15000,
 } = {}) {
   const cleanText = stripForTts(text).slice(0, 500);
   if (!cleanText) throw new Error('text required');
@@ -452,58 +457,64 @@ export async function synthesizeNaturalVoice({
     return out;
   };
 
-  // 1. Primary (when GEMINI_API_KEY is set): Gemini Native Neural Tamil Voice ('Aoede' — warm natural human Tamil!)
+  // 1. Primary (when GEMINI_API_KEY is set): Gemini Neural Tamil Voice ('Aoede' — fast Lite GA first, then 2.5 preview fallback)
   if (useGemFirst) {
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const gemLimitMs = Math.min(11000, timeoutMs);
-    const timer = controller ? setTimeout(() => controller.abort(), gemLimitMs) : null;
-    try {
-      const ttsPrompt = detected === 'ta' || detected === 'tanglish'
-        ? `Say warmly and naturally in Tamil like a friendly young woman assistant: ${cleanText}`
-        : `Say warmly and clearly in a natural friendly tone: ${cleanText}`;
-      const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent';
-      const resp = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: ttsPrompt }] }],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
+    const ttsPrompt = detected === 'ta' || detected === 'tanglish'
+      ? `Say warmly and naturally in Tamil: ${cleanText}`
+      : `Say warmly and clearly: ${cleanText}`;
+    for (let mi = 0; mi < GEMINI_TTS_MODELS.length; mi++) {
+      const ttsModel = GEMINI_TTS_MODELS[mi];
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const gemLimitMs = mi === 0 ? Math.min(8000, timeoutMs) : Math.min(16000, timeoutMs);
+      const timer = controller ? setTimeout(() => controller.abort(), gemLimitMs) : null;
+      const t0 = Date.now();
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent`;
+        const resp = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: ttsPrompt }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Aoede' } },
+              },
             },
-          },
-        }),
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      if (resp.ok) {
-        const j = await resp.json();
-        const parts = j?.candidates?.[0]?.content?.parts || [];
-        const inline = parts.find(p => p?.inlineData?.data)?.inlineData;
-        if (inline?.data) {
-          const rawBuf = Buffer.from(inline.data, 'base64');
-          const mime = String(inline.mimeType || '').toLowerCase();
-          const out = (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg'))
-            ? { buffer: rawBuf, contentType: mime.split(';')[0], provider: 'gemini-neural' }
-            : { buffer: pcmToWavBuffer(rawBuf, Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000), contentType: 'audio/wav', provider: 'gemini-neural' };
-          return saveCache(out);
+          }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (resp.ok) {
+          const j = await resp.json();
+          const parts = j?.candidates?.[0]?.content?.parts || [];
+          const inline = parts.find(p => p?.inlineData?.data)?.inlineData;
+          if (inline?.data) {
+            const rawBuf = Buffer.from(inline.data, 'base64');
+            const mime = String(inline.mimeType || '').toLowerCase();
+            const out = (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg'))
+              ? { buffer: rawBuf, contentType: mime.split(';')[0], provider: `gemini-neural:${ttsModel}` }
+              : { buffer: pcmToWavBuffer(rawBuf, Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000), contentType: 'audio/wav', provider: `gemini-neural:${ttsModel}` };
+            console.log(`[tts] ok ${ttsModel} lang=${tl} bytes=${out.buffer.length} ms=${Date.now() - t0}`);
+            return saveCache(out);
+          }
+          console.warn(`[tts] ${ttsModel} empty audio (lang=${tl}, len=${cleanText.length})`);
+        } else {
+          let errSnippet = '';
+          try {
+            const ej = await resp.json();
+            errSnippet = sanitizeAiError(ej?.error?.message || `HTTP ${resp.status}`, key);
+          } catch {
+            errSnippet = `HTTP ${resp.status}`;
+          }
+          console.warn(`[tts] ${ttsModel} failed (HTTP ${resp.status}, lang=${tl}, ms=${Date.now() - t0}): ${errSnippet}`);
+          if (resp.status === 401 || resp.status === 403) break;
         }
-        console.warn(`[tts] gemini-neural empty audio (lang=${tl}, len=${cleanText.length})`);
-      } else {
-        let errSnippet = '';
-        try {
-          const ej = await resp.json();
-          errSnippet = sanitizeAiError(ej?.error?.message || `HTTP ${resp.status}`, key);
-        } catch {
-          errSnippet = `HTTP ${resp.status}`;
-        }
-        console.warn(`[tts] gemini-neural failed (HTTP ${resp.status}, lang=${tl}): ${errSnippet}`);
+      } catch (err) {
+        const msg = sanitizeAiError(err?.name === 'AbortError' ? `timeout after ${gemLimitMs}ms` : (err?.message || String(err)), key);
+        console.warn(`[tts] ${ttsModel} error (lang=${tl}, ms=${Date.now() - t0}): ${msg}`);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-    } catch (err) {
-      const msg = sanitizeAiError(err?.name === 'AbortError' ? `timeout after ${gemLimitMs}ms` : (err?.message || String(err)), key);
-      console.warn(`[tts] gemini-neural error (lang=${tl}): ${msg}`);
-    } finally {
-      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1862,7 +1873,7 @@ export async function prewarmTtsCache(apiKey = '', fetchImpl = globalThis.fetch)
     { text: 'வணக்கம்! நான் நிஷா. சொல்லுங்க?', lang: 'ta' },
     { text: 'Yes, tell me?', lang: 'en' },
   ];
-  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 9500 })));
+  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 15000 })));
 }
 
 function vaultFilePriority(name) {
@@ -3202,7 +3213,7 @@ export function createGatewayApp(opts = {}) {
           apiKey: GEMINI_API_KEY,
           preferGemini: true,
           fetchImpl: aiFetch,
-          timeoutMs: 9500,
+          timeoutMs: 12000,
         });
         if (ttsOut && ttsOut.buffer && ttsOut.buffer.length > 0 && ttsOut.buffer.length <= MAX_INLINE_AUDIO_BYTES) {
           inlineAudio = {
