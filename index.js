@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.7.1';
+const GATEWAY_VERSION = '2.7.2';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -44,7 +44,7 @@ const MAX_AI_CONTEXT_BALANCES = 40;
 const MAX_AI_CONTEXT_STAGES = 16;
 const MAX_AI_HISTORY_TURNS = 6;
 const MAX_INLINE_AUDIO_CHARS = 240;
-const MAX_INLINE_AUDIO_BYTES = 450000;
+const MAX_INLINE_AUDIO_BYTES = 900000;
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_ACTION_TYPES = new Set([
   'none', 'prefill_bill', 'prefill_order', 'update_stage',
@@ -424,7 +424,7 @@ export async function synthesizeNaturalVoice({
   apiKey = '',
   preferGemini = true,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 7000,
+  timeoutMs = 11000,
 } = {}) {
   const cleanText = stripForTts(text).slice(0, 500);
   if (!cleanText) throw new Error('text required');
@@ -455,7 +455,8 @@ export async function synthesizeNaturalVoice({
   // 1. Primary (when GEMINI_API_KEY is set): Gemini Native Neural Tamil Voice ('Aoede' — warm natural human Tamil!)
   if (useGemFirst) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), Math.min(7500, timeoutMs)) : null;
+    const gemLimitMs = Math.min(11000, timeoutMs);
+    const timer = controller ? setTimeout(() => controller.abort(), gemLimitMs) : null;
     try {
       const ttsPrompt = detected === 'ta' || detected === 'tanglish'
         ? `Say warmly and naturally in Tamil like a friendly young woman assistant: ${cleanText}`
@@ -477,7 +478,8 @@ export async function synthesizeNaturalVoice({
       });
       if (resp.ok) {
         const j = await resp.json();
-        const inline = j?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        const parts = j?.candidates?.[0]?.content?.parts || [];
+        const inline = parts.find(p => p?.inlineData?.data)?.inlineData;
         if (inline?.data) {
           const rawBuf = Buffer.from(inline.data, 'base64');
           const mime = String(inline.mimeType || '').toLowerCase();
@@ -486,8 +488,21 @@ export async function synthesizeNaturalVoice({
             : { buffer: pcmToWavBuffer(rawBuf, Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000), contentType: 'audio/wav', provider: 'gemini-neural' };
           return saveCache(out);
         }
+        console.warn(`[tts] gemini-neural empty audio (lang=${tl}, len=${cleanText.length})`);
+      } else {
+        let errSnippet = '';
+        try {
+          const ej = await resp.json();
+          errSnippet = sanitizeAiError(ej?.error?.message || `HTTP ${resp.status}`, key);
+        } catch {
+          errSnippet = `HTTP ${resp.status}`;
+        }
+        console.warn(`[tts] gemini-neural failed (HTTP ${resp.status}, lang=${tl}): ${errSnippet}`);
       }
-    } catch {} finally {
+    } catch (err) {
+      const msg = sanitizeAiError(err?.name === 'AbortError' ? `timeout after ${gemLimitMs}ms` : (err?.message || String(err)), key);
+      console.warn(`[tts] gemini-neural error (lang=${tl}): ${msg}`);
+    } finally {
       if (timer) clearTimeout(timer);
     }
   }
@@ -1847,7 +1862,7 @@ export async function prewarmTtsCache(apiKey = '', fetchImpl = globalThis.fetch)
     { text: 'வணக்கம்! நான் நிஷா. சொல்லுங்க?', lang: 'ta' },
     { text: 'Yes, tell me?', lang: 'en' },
   ];
-  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 4000 })));
+  await Promise.allSettled(phrases.map(p => synthesizeNaturalVoice({ ...p, apiKey, fetchImpl, timeoutMs: 9500 })));
 }
 
 function vaultFilePriority(name) {
@@ -3187,7 +3202,7 @@ export function createGatewayApp(opts = {}) {
           apiKey: GEMINI_API_KEY,
           preferGemini: true,
           fetchImpl: aiFetch,
-          timeoutMs: 5500,
+          timeoutMs: 9500,
         });
         if (ttsOut && ttsOut.buffer && ttsOut.buffer.length > 0 && ttsOut.buffer.length <= MAX_INLINE_AUDIO_BYTES) {
           inlineAudio = {
