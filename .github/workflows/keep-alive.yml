@@ -2,18 +2,34 @@
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/10 * * * *'
+    - cron: '5-59/10 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: keep-alive-ping
+  cancel-in-progress: false
+
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
-      - name: Ping Render /health endpoint
+      - name: Ping Render /health endpoint (wait through cold start)
         run: |
-          curl -fsS --retry 4 --retry-delay 10 --retry-all-errors --max-time 60 https://ownit-wa-gateway.onrender.com/health
-          echo ""
+          URL="https://ownit-wa-gateway.onrender.com/health"
+          for i in $(seq 1 12); do
+            BODY="$(curl -sS -w "\n%{http_code}" --max-time 25 "$URL" || true)"
+            CODE="$(echo "$BODY" | tail -n1)"
+            if [ "$CODE" = "200" ]; then
+              echo "OK (attempt $i): $(echo "$BODY" | head -n1)"
+              exit 0
+            fi
+            echo "Attempt $i returned HTTP ${CODE:-ERR}; retrying in 10s..."
+            sleep 10
+          done
+          echo "Failed to wake $URL after 12 attempts"
+          exit 1
