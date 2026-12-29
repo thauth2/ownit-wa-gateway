@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.3';
+const GATEWAY_VERSION = '2.8.4';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -454,6 +454,78 @@ export function clearTtsCooldowns() {
   _ttsRateLimitUntil.clear();
 }
 
+export function normalizeTextForNaturalTts(text, lang = 'tanglish') {
+  let s = stripForTts(text);
+  if (!s) return '';
+  const l = String(lang || 'tanglish').trim().toLowerCase();
+  const currencyWord = (l === 'ta' || l === 'tanglish')
+    ? 'ரூபாய்'
+    : l === 'hi'
+      ? 'रुपये'
+      : l === 'ml'
+        ? 'രൂപ'
+        : l === 'te'
+          ? 'రూపాయలు'
+          : 'rupees';
+  // Expand currency symbols/prefixes so neural TTS pronounces amounts naturally instead of reading "symbol"
+  s = s.replace(/(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d+)?)/gi, (_, numStr) => {
+    const cleanNum = String(numStr).replace(/,/g, '');
+    return `${cleanNum} ${currencyWord}`;
+  });
+  // Expand common shop abbreviations for smooth natural speech
+  const ampWord = (l === 'ta' || l === 'tanglish') ? 'மற்றும்' : 'and';
+  s = s
+    .replace(/\s*&\s*/g, ` ${ampWord} `)
+    .replace(/\bqty\b\.?/gi, 'quantity')
+    .replace(/\bbal\b\.?/gi, 'balance')
+    .replace(/\binv\b\.?/gi, 'invoice')
+    .replace(/\bph\b\.?/gi, 'phone')
+    .replace(/\bUPI\b/g, 'U P I')
+    .replace(/\bGST\b/g, 'G S T')
+    .replace(/\bEB\b/g, 'E B');
+  // Replace dense visual separators with natural breathing pauses
+  s = s
+    .replace(/\s*[•|—–]\s*/g, ', ')
+    .replace(/(\d)\s*\/\s*(\d)/g, '$1 slash $2')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\s+,/g, ',')
+    .replace(/^[,\s]+|[,\s]+$/g, '')
+    .trim();
+  return s.slice(0, 500);
+}
+
+export function buildVoiceStyleDescription(voice = 'Aoede', lang = 'tanglish', text = '') {
+  const safeVoice = normalizeTtsVoice(voice);
+  const l = String(lang || 'tanglish').trim().toLowerCase();
+  const s = String(text || '');
+  const voiceTone = safeVoice === 'Kore'
+    ? 'crisp, calm, confident, crystal-clear diction'
+    : safeVoice === 'Leda'
+      ? 'gentle, soft-spoken, reassuring, unhurried tone'
+      : 'warm, melodic, cheerful, naturally conversational';
+  const langDelivery = l === 'tanglish'
+    ? 'young Tamil woman speaking everyday spoken Tamil mixed smoothly with English shop words in a natural Tamil Nadu accent'
+    : l === 'ta'
+      ? 'young Tamil woman speaking clear, everyday conversational Tamil in a natural Tamil Nadu accent'
+      : l === 'hi'
+        ? 'young Indian woman speaking warm, clear everyday conversational Hindi'
+        : l === 'ml'
+          ? 'young Malayali woman speaking warm, clear everyday conversational Malayalam'
+          : l === 'te'
+            ? 'young Telugu woman speaking warm, clear everyday conversational Telugu'
+            : 'young Indian woman speaking warm, clear, natural Indian English';
+  let moodCue = '';
+  if (/^(vanakkam|வணக்கம்|hello|hi|namaste|नमस्ते|നമസ്കാരം|నమస్కారం)/i.test(s.trim())) {
+    moodCue = ', welcoming greeting smile';
+  } else if (/overdue|urgent|ஓவர்டியூ|அவசரம்|ओवरड्यू|അതിവേഗം/i.test(s)) {
+    moodCue = ', attentive and gently reassuring';
+  } else if (/\d{2,}|ரூபாய்|rupees|रुपये|രൂപ|రూపాయలు|balance|பாக்கி/i.test(s)) {
+    moodCue = ', steady clear pace on numbers and amounts';
+  }
+  return `${voiceTone}; ${langDelivery}${moodCue}`;
+}
+
 export async function synthesizeNaturalVoice({
   text,
   lang = 'tanglish',
@@ -463,12 +535,13 @@ export async function synthesizeNaturalVoice({
   fetchImpl = globalThis.fetch,
   timeoutMs = 15000,
 } = {}) {
-  const cleanText = stripForTts(text).slice(0, 500);
-  if (!cleanText) throw new Error('text required');
+  const rawClean = stripForTts(text).slice(0, 500);
+  if (!rawClean) throw new Error('text required');
   if (typeof fetchImpl !== 'function') throw new Error('Fetch unavailable');
 
   const safeVoice = normalizeTtsVoice(voice);
-  const detected = detectAssistantLang(cleanText, lang);
+  const detected = detectAssistantLang(rawClean, lang);
+  const cleanText = normalizeTextForNaturalTts(rawClean, detected) || rawClean;
   const gttsLangMap = { ta: 'ta', tanglish: 'ta', en: 'en', hi: 'hi', ml: 'ml', te: 'te' };
   const tl = gttsLangMap[detected] || 'ta';
   const key = String(apiKey || '').trim();
@@ -495,11 +568,7 @@ export async function synthesizeNaturalVoice({
   //      style instructions go in parts[0].speechMetadata.style (otherwise the prompt is read aloud!).
   //    - legacy gemini-2.5-* preview TTS accepts inline style direction prefix.
   if (useGemFirst) {
-    const styleDesc = detected === 'tanglish'
-      ? 'warm, friendly, conversational young Tamil woman speaking natural Tamil mixed with English shop words'
-      : detected === 'ta'
-        ? 'warm, friendly, natural young Tamil woman speaking clear everyday Tamil'
-        : 'warm, clear, friendly young woman speaking naturally';
+    const styleDesc = buildVoiceStyleDescription(safeVoice, detected, cleanText);
     const hasTamilScript = /[\u0B80-\u0BFF]/.test(cleanText);
     const ttsDeadline = Date.now() + Math.max(1500, Number(timeoutMs) || 15000);
     for (let mi = 0; mi < GEMINI_TTS_MODELS.length; mi++) {
@@ -1822,7 +1891,7 @@ export async function callGeminiBackend({
     'When there is an overdue order or notable balance relevant to the question, mention it briefly and helpfully. ' +
     'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
     `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
-    'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent; otherwise set ttsText equal to spokenText. ' +
+    'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent. Place natural breathing commas before amounts or counts, write currency as ரூபாய் (not ₹), and avoid stiff formal textbook Tamil; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
     '{"spokenText":"...","ttsText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
     'For update_stage, copy exact orderId from SHOP_DATA.activeOrders. Use action.type="none" for pure Q&A.\n\n' +
