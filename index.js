@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.4';
+const GATEWAY_VERSION = '2.8.5';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -2236,6 +2236,7 @@ export function createGatewayApp(opts = {}) {
     lastBackupAt: null,
     lastRestoreAt: null,
     lastError: null,
+    vaultKeyMismatch: new Set(),
     dirtyShops: new Set(),
     timers: new Map(),
     inFlight: new Map(),
@@ -2477,6 +2478,7 @@ export function createGatewayApp(opts = {}) {
           throw new Error(`vault PUT HTTP ${resp ? resp.status : 'no-response'}`);
         }
         cloudVault.dirtyShops.delete(shopId);
+        cloudVault.vaultKeyMismatch.delete(shopId);
         cloudVault.lastBackupAt = Date.now();
         cloudVault.lastError = null;
         console.log(`[cloud-vault] backed up ${shopId} (${envelope.fileCount} files)`);
@@ -2567,6 +2569,7 @@ export function createGatewayApp(opts = {}) {
     if (!cloudVault.enabled || !validShop(shopId)) return false;
     clearVaultTimer(shopId);
     cloudVault.dirtyShops.delete(shopId);
+    cloudVault.vaultKeyMismatch.delete(shopId);
     try {
       const url = `${BACKUP_URL}/${encodeURIComponent(shopId)}.json`;
       const controller = new AbortController();
@@ -2621,7 +2624,13 @@ export function createGatewayApp(opts = {}) {
               }
             }
           } catch (bErr) {
-            console.error('[cloud-vault] botcfg restore error:', bErr?.message || bErr);
+            const bMsg = bErr?.message || String(bErr);
+            if (/Unsupported state|unable to authenticate/i.test(bMsg)) {
+              cloudVault.vaultKeyMismatch.add('botcfg');
+              console.error('[cloud-vault] botcfg backup key mismatch — re-save Bot Config once to re-encrypt');
+            } else {
+              console.error('[cloud-vault] botcfg restore error:', bMsg);
+            }
           }
           continue;
         }
@@ -2631,10 +2640,17 @@ export function createGatewayApp(opts = {}) {
           const filesObj = decryptSessionPayload(envelope, shopId, BACKUP_KEY);
           if (!filesObj['creds.json']) continue;
           const count = writeSessionFilesAtomic(dir, filesObj);
+          cloudVault.vaultKeyMismatch.delete(shopId);
           restored.push({ shopId, files: count });
           console.log(`[cloud-vault] restored ${shopId} (${count} files)`);
         } catch (decErr) {
-          cloudVault.lastError = `restore ${shopId}: ${decErr?.message || decErr}`;
+          const dMsg = decErr?.message || String(decErr);
+          if (/Unsupported state|unable to authenticate/i.test(dMsg)) {
+            cloudVault.vaultKeyMismatch.add(shopId);
+            cloudVault.lastError = `restore ${shopId}: vault key mismatch (scan QR once to overwrite)`;
+          } else {
+            cloudVault.lastError = `restore ${shopId}: ${dMsg}`;
+          }
           console.error(`[cloud-vault] ${cloudVault.lastError}`);
         }
       }
@@ -2826,7 +2842,11 @@ export function createGatewayApp(opts = {}) {
             s.lastError = null;
             s.number = (sock.user?.id || '').split(':')[0].split('@')[0];
             console.log(`[${shopId}] connected ${s.number}`);
-            scheduleCloudBackup(shopId);
+            if (cloudVault.enabled) {
+              backupShopToCloud(shopId).catch(() => {});
+            } else {
+              scheduleCloudBackup(shopId);
+            }
           }
           if (connection === 'close') {
             const code = lastDisconnect?.error?.output?.statusCode;
@@ -3084,8 +3104,22 @@ export function createGatewayApp(opts = {}) {
 
   // poll panna (every 2s)
   app.get('/wa/:shopId/status', (req, res) => {
-    const s = sessions.get(req.params.shopId);
-    if (!s) return res.json({ status: 'none', qr: null, number: null, queueDepth: 0 });
+    const shopId = req.params.shopId;
+    const s = sessions.get(shopId);
+    const hasMismatch = cloudVault.vaultKeyMismatch.has(shopId);
+    const vaultHint = hasMismatch
+      ? 'Old encrypted session backup key mismatch — scan QR once to relink and save a fresh backup.'
+      : null;
+    if (!s) {
+      return res.json({
+        status: 'none',
+        qr: null,
+        number: null,
+        queueDepth: 0,
+        vaultKeyMismatch: hasMismatch,
+        ...(vaultHint ? { vaultHint } : {}),
+      });
+    }
     res.json({
       status: s.status,
       qr: s.qr,
@@ -3095,6 +3129,8 @@ export function createGatewayApp(opts = {}) {
       sentCount: s.sentCount || 0,
       failedCount: s.failedCount || 0,
       lastSentAt: s.lastSentAt || null,
+      vaultKeyMismatch: hasMismatch,
+      ...(vaultHint ? { vaultHint } : {}),
     });
   });
 
@@ -3617,6 +3653,7 @@ export function createGatewayApp(opts = {}) {
         lastRestoreAt: cloudVault.lastRestoreAt,
         lastError: cloudVault.lastError,
         pendingShops: cloudVault.dirtyShops.size,
+        vaultKeyMismatchShops: [...cloudVault.vaultKeyMismatch],
       },
     });
   });
