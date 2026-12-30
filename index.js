@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.5';
+const GATEWAY_VERSION = '2.8.6';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -432,7 +432,7 @@ function chunkTtsText(text, maxLen = 170) {
 }
 
 const _ttsAudioCache = new Map();
-const MAX_TTS_CACHE_ENTRIES = 32;
+const MAX_TTS_CACHE_ENTRIES = 64;
 
 const GEMINI_TTS_MODELS = [
   'gemini-3.8-flash-lite-tts',
@@ -452,6 +452,78 @@ const TTS_RATE_LIMIT_COOLDOWN_MS = 45000;
 
 export function clearTtsCooldowns() {
   _ttsRateLimitUntil.clear();
+}
+
+// Multi-word phrases first so longer boutique/print terms convert cleanly before single words
+const SHOP_PHONETIC_TAMIL_MAP = [
+  [/\bpattu\s+pavadai\b/gi, 'பட்டுப் பாவாடை'],
+  [/\blining\s+blouse\b/gi, 'லைனிங் பிளவுஸ்'],
+  [/\baari\s+blouse\b/gi, 'ஆரி பிளவுஸ்'],
+  [/\bboat\s*[-]?\s*neck\b/gi, 'போட் நெக்'],
+  [/\bpuff\s+sleeve\b/gi, 'பஃப் ஸ்லீவ்'],
+  [/\belbow\s+sleeve\b/gi, 'எல்போ ஸ்லீவ்'],
+  [/\bfall\s+(?:and\s+)?pico\b/gi, 'ஃபால் பிக்கோ'],
+  [/\bglow\s+sign\b/gi, 'க்ளோ சைன்'],
+  [/\bvisiting\s+cards?\b/gi, 'விசிட்டிங் கார்டு'],
+  [/\bbill\s+books?\b/gi, 'பில் புக்'],
+  [/\bspiral\s+binding\b/gi, 'ஸ்பைரல் பைன்டிங்'],
+  [/\bprint\s*[-]?\s*outs?\b/gi, 'பிரிண்ட் அவுட்'],
+  [/\bsublimation\b/gi, 'சப்ளிமேஷன்'],
+  [/\blamination\b/gi, 'லேமினேஷன்'],
+  [/\balterations?\b/gi, 'ஆல்டரேஷன்'],
+  [/\bmuhurtham\b/gi, 'முகூர்த்தம்'],
+  [/\bchudidars?\b/gi, 'சுடிதார்'],
+  [/\banarkalis?\b/gi, 'அனார்கலி'],
+  [/\bzardosi\b/gi, 'ஜர்தோஸி'],
+  [/\bbrochures?\b/gi, 'ப்ரோஷர்'],
+  [/\bpamphlets?\b/gi, 'பாம்ப்லெட்'],
+  [/\bstitching\b/gi, 'ஸ்டிச்சிங்'],
+  [/\bdelivery\b/gi, 'டெலிவரி'],
+  [/\blehengas?\b/gi, 'லெஹங்கா'],
+  [/\bpavadai\b/gi, 'பாவாடை'],
+  [/\bblouses?\b/gi, 'பிளவுஸ்'],
+  [/\blining\b/gi, 'லைனிங்'],
+  [/\bmaggam\b/gi, 'மக்கம்'],
+  [/\bsalwar\b/gi, 'சல்வார்'],
+  [/\bkameez\b/gi, 'கமீஸ்'],
+  [/\bsattai\b/gi, 'சட்டை'],
+  [/\bkurtis?\b/gi, 'குர்த்தி'],
+  [/\blangas?\b/gi, 'லங்கா'],
+  [/\bbridal\b/gi, 'பிரைடல்'],
+  [/\bcutting\b/gi, 'கட்டிங்'],
+  [/\bironing\b/gi, 'அயர்னிங்'],
+  [/\btrial\b/gi, 'ட்ரையல்'],
+  [/\boverdue\b/gi, 'ஓவர்டியூ'],
+  [/\bpending\b/gi, 'பென்டிங்'],
+  [/\burgent\b/gi, 'அர்ஜென்ட்'],
+  [/\badvance\b/gi, 'அட்வான்ஸ்'],
+  [/\bbalance\b/gi, 'பேலன்ஸ்'],
+  [/\bready\b/gi, 'ரெடி'],
+  [/\baari\b/gi, 'ஆரி'],
+  [/\bzari\b/gi, 'ஜரி'],
+  [/\bchudi\b/gi, 'சுடி'],
+  [/\bpattu\b/gi, 'பட்டு'],
+  [/\bpiping\b/gi, 'பைப்பிங்'],
+  [/\bbrocade\b/gi, 'ப்ரோகேட்'],
+  [/\btassels?\b/gi, 'டேசல்'],
+  [/\bkutchu\b/gi, 'குச்சு'],
+  [/\bflex\b/gi, 'ஃப்ளெக்ஸ்'],
+  [/\bbanners?\b/gi, 'பேனர்'],
+  [/\bvinyl\b/gi, 'வினைல்'],
+  [/\bstickers?\b/gi, 'ஸ்டிக்கர்'],
+  [/\bstandees?\b/gi, 'ஸ்டாண்டி'],
+  [/\bxerox\b/gi, 'ஜெராக்ஸ்'],
+];
+
+export function applyShopPhoneticDict(text, lang = 'tanglish') {
+  let s = String(text || '');
+  const l = String(lang || 'tanglish').trim().toLowerCase();
+  if (!s || (l !== 'ta' && l !== 'tanglish')) return s;
+  for (let i = 0; i < SHOP_PHONETIC_TAMIL_MAP.length; i++) {
+    const [re, taWord] = SHOP_PHONETIC_TAMIL_MAP[i];
+    s = s.replace(re, taWord);
+  }
+  return s;
 }
 
 export function normalizeTextForNaturalTts(text, lang = 'tanglish') {
@@ -483,6 +555,10 @@ export function normalizeTextForNaturalTts(text, lang = 'tanglish') {
     .replace(/\bUPI\b/g, 'U P I')
     .replace(/\bGST\b/g, 'G S T')
     .replace(/\bEB\b/g, 'E B');
+  // Apply boutique & print-shop Tamil phonetic dictionary for natural Tamil Nadu pronunciation
+  if (l === 'ta' || l === 'tanglish') {
+    s = applyShopPhoneticDict(s, l);
+  }
   // Replace dense visual separators with natural breathing pauses
   s = s
     .replace(/\s*[•|—–]\s*/g, ', ')
