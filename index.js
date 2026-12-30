@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.8.6';
+const GATEWAY_VERSION = '2.9.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -47,14 +47,16 @@ const MAX_INLINE_AUDIO_CHARS = 240;
 const MAX_INLINE_AUDIO_BYTES = 900000;
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_ACTION_TYPES = new Set([
-  'none', 'prefill_bill', 'prefill_order', 'update_stage',
-  'add_expense', 'send_whatsapp', 'open_customer', 'open_page', 'show_summary',
+  'none', 'prefill_bill', 'prefill_order', 'create_order', 'update_stage',
+  'add_expense', 'send_whatsapp', 'send_tracking_link', 'toggle_shop_status',
+  'save_memory', 'open_customer', 'open_page', 'show_summary',
 ]);
 const ALLOWED_NAV_PAGES = new Set([
   'dashboard', 'sales', 'walkin', 'customers', 'orders', 'todaywork',
   'expenses', 'reports', 'products', 'settings', 'sizeguide',
 ]);
-const OWNER_ONLY_ACTIONS = new Set(['send_whatsapp', 'add_expense']);
+const OWNER_ONLY_ACTIONS = new Set(['send_whatsapp', 'add_expense', 'send_tracking_link', 'toggle_shop_status', 'save_memory']);
+const MAX_AGENT_ACTIONS = 5;
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded
@@ -1578,6 +1580,9 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const page = ALLOWED_NAV_PAGES.has(pageRaw) ? pageRaw : '';
   const urgent = Boolean(rawAction.urgent);
   const category = cleanStr(rawAction.category, 40);
+  const note = cleanStr(rawAction.note || rawAction.memory || rawAction.message, 160);
+  const openFlag = typeof rawAction.open === 'boolean' ? rawAction.open : undefined;
+  const qty = Number.isFinite(Number(rawAction.qty)) ? Math.max(1, Math.min(99, Math.round(Number(rawAction.qty)))) : 0;
 
   // For stage updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
   let orderId = cleanStr(rawAction.orderId, 48);
@@ -1590,6 +1595,17 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     if (!orderId && !customer) return none;
     if (!newStage) return none;
   }
+  if (type === 'send_tracking_link') {
+    const orders = Array.isArray(context.activeOrders) ? context.activeOrders : [];
+    if (orderId) {
+      const exists = orders.some(o => o && String(o.orderId || '').trim() === orderId);
+      if (!exists) orderId = '';
+    }
+    if (!orderId && !customer) return none;
+  }
+  if (type === 'create_order' && (!customer || !item)) return none;
+  if (type === 'save_memory' && (!customer || !note)) return none;
+  if (type === 'toggle_shop_status' && typeof openFlag !== 'boolean') return none;
   if (type === 'add_expense' && !(amount > 0)) return none;
   if (type === 'open_page' && !page) return none;
   if (type === 'open_customer' && !customer) return none;
@@ -1601,12 +1617,30 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     ...(item ? { item } : {}),
     ...(newStage ? { newStage } : {}),
     ...(amount > 0 ? { amount } : {}),
+    ...(qty > 0 ? { qty } : {}),
     ...(deliveryDate ? { deliveryDate } : {}),
     ...(category ? { category } : {}),
     ...(message ? { message } : {}),
+    ...(type === 'save_memory' && note ? { note } : {}),
+    ...(type === 'toggle_shop_status' ? { open: openFlag } : {}),
     ...(page ? { page } : {}),
     ...(urgent ? { urgent: true } : {}),
   };
+}
+
+export function sanitizeAssistantActions(rawActions, fallbackAction = null, context = {}, role = 'owner') {
+  const list = Array.isArray(rawActions) ? rawActions : [];
+  const out = [];
+  for (const raw of list) {
+    if (out.length >= MAX_AGENT_ACTIONS) break;
+    const cleaned = sanitizeAssistantAction(raw, context, role);
+    if (cleaned && cleaned.type !== 'none') out.push(cleaned);
+  }
+  if (!out.length && fallbackAction) {
+    const single = sanitizeAssistantAction(fallbackAction, context, role);
+    if (single && single.type !== 'none') out.push(single);
+  }
+  return out;
 }
 
 function sanitizeQuickReplies(rawReplies, lang = 'ta') {
@@ -1663,10 +1697,12 @@ export function parseStructuredAiOutput(rawText, context = {}, role = 'owner', l
     const spoken = stripForTts(parsed?.spokenText || parsed?.reply || parsed?.text || '');
     if (!spoken) return fallback();
     const ttsText = stripForTts(parsed?.ttsText || '').slice(0, 360);
+    const actions = sanitizeAssistantActions(parsed?.actions, parsed?.action, context, role);
     return {
       spokenText: spoken,
       ...(ttsText ? { ttsText } : {}),
-      action: sanitizeAssistantAction(parsed?.action, context, role),
+      action: actions[0] || { type: 'none' },
+      actions,
       quickReplies: sanitizeQuickReplies(parsed?.quickReplies, lang),
     };
   } catch {
@@ -1969,8 +2005,11 @@ export async function callGeminiBackend({
     `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
     'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent. Place natural breathing commas before amounts or counts, write currency as ரூபாய் (not ₹), and avoid stiff formal textbook Tamil; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
-    '{"spokenText":"...","ttsText":"...","action":{"type":"none|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"deliveryDate":"YYYY-MM-DD","category":"","message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false},"quickReplies":["short chip 1","short chip 2"]}. ' +
-    'For update_stage, copy exact orderId from SHOP_DATA.activeOrders. Use action.type="none" for pure Q&A.\n\n' +
+    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"qty":1,"deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
+    'You are an autonomous multi-step AI Agent! When the user asks for multiple tasks in one sentence (e.g. "Lakshmi blouse Ready-ku maathu apram tracking link WhatsApp anuppu", or "250 petrol selavu podu apram today sales sollu"), put ALL steps in order inside "actions" (max 5). ' +
+    'Use "create_order" directly when customer name + item are clear (no need to ask them to open a form). ' +
+    'Use "update_stage" with exact orderId from SHOP_DATA.activeOrders (Tailors stages: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital stages: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). ' +
+    'Use "send_tracking_link" when asked to share an order tracking link. Use "save_memory" when asked to remember a customer preference. Use "toggle_shop_status" for shop open/close requests. Use "actions":[] for pure Q&A.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
 
   const cleanHistory = sanitizeAssistantHistory(history);
@@ -2054,6 +2093,7 @@ export async function callGeminiBackend({
         text: parsed.spokenText,
         ...(parsed.ttsText ? { ttsText: parsed.ttsText } : {}),
         action: parsed.action,
+        actions: parsed.actions || (parsed.action && parsed.action.type !== 'none' ? [parsed.action] : []),
         quickReplies: parsed.quickReplies,
         model,
       };
@@ -3500,6 +3540,7 @@ export function createGatewayApp(opts = {}) {
     let spokenText = reply.spokenText;
     let ttsText = '';
     let action = sanitizeAssistantAction(ruleExtras.action, aiCtx, role);
+    let actions = action && action.type !== 'none' ? [action] : [];
     let quickReplies = ruleExtras.quickReplies;
     let aiFallbackReason = null;
 
@@ -3527,8 +3568,10 @@ export function createGatewayApp(opts = {}) {
           model = aiRes.model;
           spokenText = aiRes.text;
           ttsText = aiRes.ttsText || '';
-          if (aiRes.action && aiRes.action.type !== 'none') {
-            action = sanitizeAssistantAction(aiRes.action, aiCtx, role);
+          const aiActions = sanitizeAssistantActions(aiRes.actions, aiRes.action, aiCtx, role);
+          if (aiActions.length) {
+            actions = aiActions;
+            action = aiActions[0];
           }
           if (Array.isArray(aiRes.quickReplies) && aiRes.quickReplies.length) {
             quickReplies = aiRes.quickReplies;
@@ -3591,6 +3634,7 @@ export function createGatewayApp(opts = {}) {
       spokenText,
       ...(ttsText ? { ttsText } : {}),
       action,
+      actions,
       quickReplies,
       ...(inlineAudio || {}),
     });
