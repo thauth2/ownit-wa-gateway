@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.11.0';
+const GATEWAY_VERSION = '2.12.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -43,23 +43,23 @@ const MAX_AI_CONTEXT_ORDERS = 50;
 const MAX_AI_CONTEXT_BALANCES = 40;
 const MAX_AI_CONTEXT_STAGES = 16;
 const MAX_AI_HISTORY_TURNS = 6;
-const MAX_INLINE_AUDIO_CHARS = 240;
+const MAX_INLINE_AUDIO_CHARS = 380;
 const MAX_INLINE_AUDIO_BYTES = 900000;
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_ACTION_TYPES = new Set([
-  'none', 'prefill_bill', 'prefill_order', 'create_order', 'update_stage',
+  'none', 'prefill_bill', 'prefill_order', 'prefill_quote', 'create_order', 'update_stage',
   'edit_order', 'delete_order', 'rename_customer', 'update_customer', 'create_customer',
-  'edit_invoice', 'update_product_rate',
+  'edit_invoice', 'update_product_rate', 'save_measurement',
   'add_expense', 'record_payment', 'resend_bill', 'switch_business',
-  'send_whatsapp', 'send_tracking_link', 'toggle_shop_status',
+  'send_whatsapp', 'send_payment_reminder', 'send_tracking_link', 'toggle_shop_status',
   'save_memory', 'open_customer', 'open_page', 'show_summary',
 ]);
 const ALLOWED_NAV_PAGES = new Set([
-  'dashboard', 'sales', 'walkin', 'customers', 'orders', 'todaywork',
+  'dashboard', 'sales', 'walkin', 'quotation', 'quotations', 'customers', 'orders', 'todaywork',
   'expenses', 'reports', 'products', 'settings', 'sizeguide',
 ]);
 const OWNER_ONLY_ACTIONS = new Set([
-  'send_whatsapp', 'add_expense', 'record_payment', 'resend_bill',
+  'send_whatsapp', 'send_payment_reminder', 'add_expense', 'record_payment', 'resend_bill',
   'rename_customer', 'update_customer', 'create_customer', 'delete_order',
   'edit_invoice', 'update_product_rate',
   'send_tracking_link', 'toggle_shop_status', 'save_memory',
@@ -1590,7 +1590,9 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const category = cleanStr(rawAction.category, 40);
   const note = cleanStr(rawAction.note || rawAction.memory || rawAction.notes || rawAction.message, 180);
   const openFlag = typeof rawAction.open === 'boolean' ? rawAction.open : undefined;
-  const qty = Number.isFinite(Number(rawAction.qty)) ? Math.max(1, Math.min(99, Math.round(Number(rawAction.qty)))) : 0;
+  const hasExplicitQty = rawAction.qty !== undefined && rawAction.qty !== null && String(rawAction.qty).trim() !== '';
+  const rawQtyNum = hasExplicitQty ? Number(rawAction.qty) : NaN;
+  const qty = Number.isFinite(rawQtyNum) && rawQtyNum > 0 ? Math.max(1, Math.min(99999, Math.round(rawQtyNum))) : 0;
   const width = Number.isFinite(Number(rawAction.width)) && Number(rawAction.width) > 0 ? Math.min(999, Number(rawAction.width)) : 0;
   const height = Number.isFinite(Number(rawAction.height)) && Number(rawAction.height) > 0 ? Math.min(999, Number(rawAction.height)) : 0;
   const fittingCharge = safeMoney(rawAction.fittingCharge ?? rawAction.extraAmount);
@@ -1610,6 +1612,20 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const unit = cleanStr(rawAction.unit, 20);
   const addFlag = Boolean(rawAction.add);
   const hasUrgent = typeof rawAction.urgent === 'boolean';
+  const garmentTypeRaw = cleanStr(rawAction.garmentType || rawAction.garment, 20).toLowerCase();
+  const ALLOWED_GARMENTS = new Set(['blouse', 'sattai', 'chudidar', 'langa', 'coat']);
+  const garmentType = ALLOWED_GARMENTS.has(garmentTypeRaw) ? garmentTypeRaw : 'blouse';
+  let measurements = null;
+  if (type === 'save_measurement' && rawAction.measurements && typeof rawAction.measurements === 'object' && !Array.isArray(rawAction.measurements)) {
+    const cleanMeas = {};
+    for (const [mk, mv] of Object.entries(rawAction.measurements).slice(0, 16)) {
+      const k = String(mk || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      const v = cleanStr(mv, 20);
+      if (v) cleanMeas[k] = v;
+    }
+    if (Object.keys(cleanMeas).length > 0) measurements = cleanMeas;
+  }
 
   // For stage/order updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
   let orderId = cleanStr(rawAction.orderId, 48);
@@ -1632,12 +1648,14 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   if (type === 'create_customer' && !customer) return none;
   if (type === 'edit_invoice' && (!newName && !phone && !(fittingCharge > 0) && !(discount > 0) && !note && rawAction.fittingCharge !== 0 && rawAction.discount !== 0)) return none;
   if (type === 'update_product_rate' && (!item || !(amount > 0))) return none;
+  if (type === 'save_measurement' && (!customer || !measurements)) return none;
   if (type === 'create_order' && (!customer || !item)) return none;
   if (type === 'save_memory' && (!customer || !note)) return none;
   if (type === 'toggle_shop_status' && typeof openFlag !== 'boolean') return none;
   if (type === 'add_expense' && !(amount > 0)) return none;
   if (type === 'record_payment' && (!(amount > 0) || !customer)) return none;
   if (type === 'resend_bill' && !customer && !invoiceNo) return none;
+  if (type === 'send_payment_reminder' && !customer) return none;
   if (type === 'switch_business' && !business) return none;
   if (type === 'open_page' && !page) return none;
   if (type === 'open_customer' && !customer) return none;
@@ -1653,8 +1671,9 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     ...(item ? { item } : {}),
     ...(unit ? { unit } : {}),
     ...(addFlag && type === 'update_product_rate' ? { add: true } : {}),
+    ...(type === 'save_measurement' ? { garmentType, measurements } : {}),
     ...(newStage ? { newStage } : {}),
-    ...(amount > 0 && (role === 'owner' || type === 'create_order' || type === 'prefill_bill' || type === 'prefill_order') ? { amount } : {}),
+    ...(amount > 0 && (role === 'owner' || type === 'create_order' || type === 'prefill_bill' || type === 'prefill_order' || type === 'prefill_quote') ? { amount } : {}),
     ...(qty > 0 ? { qty } : {}),
     ...(width > 0 ? { width } : {}),
     ...(height > 0 ? { height } : {}),
@@ -1723,7 +1742,9 @@ export function parseStructuredAiOutput(rawText, context = {}, role = 'owner', l
           spokenText: recovered,
           ...(recoveredTts ? { ttsText: recoveredTts.slice(0, 360) } : {}),
           action: { type: 'none' },
+          actions: [],
           quickReplies: sanitizeQuickReplies(null, lang),
+          structured: true,
         };
       }
     }
@@ -1750,6 +1771,7 @@ export function parseStructuredAiOutput(rawText, context = {}, role = 'owner', l
       action: actions[0] || { type: 'none' },
       actions,
       quickReplies: sanitizeQuickReplies(parsed?.quickReplies, lang),
+      structured: true,
     };
   } catch {
     return fallback();
@@ -1899,6 +1921,10 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
         todayCash: safeMoney(clientSummary.todayCash),
         todayUpi: safeMoney(clientSummary.todayUpi),
         todayExpense: safeMoney(clientSummary.todayExpense),
+        ...(clientSummary.monthSales !== undefined ? { monthSales: safeMoney(clientSummary.monthSales) } : {}),
+        ...(clientSummary.monthExpense !== undefined ? { monthExpense: safeMoney(clientSummary.monthExpense) } : {}),
+        ...(clientSummary.monthNetProfit !== undefined ? { monthNetProfit: (Number.isFinite(Number(clientSummary.monthNetProfit)) ? Math.max(-1e9, Math.min(1e9, Math.round(Number(clientSummary.monthNetProfit)))) : 0) } : {}),
+        ...(clientSummary.last7DaysSales !== undefined ? { last7DaysSales: safeMoney(clientSummary.last7DaysSales) } : {}),
         pendingTotalDue: safeMoney(clientSummary.pendingTotalDue ?? clientSummary.pendingTotal),
         activeOrdersCount: safeCount(clientSummary.activeOrdersCount ?? clientSummary.pendingCount),
         dueToday: safeCount(clientSummary.dueToday),
@@ -2076,13 +2102,13 @@ export async function callGeminiBackend({
     `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
     'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent. Place natural breathing commas before amounts or counts, write currency as ரூபாய் (not ₹), and avoid stiff formal textbook Tamil; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
-    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|edit_order|delete_order|update_stage|rename_customer|update_customer|create_customer|edit_invoice|update_product_rate|prefill_bill|prefill_order|add_expense|record_payment|resend_bill|switch_business|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","invoiceNo":"","business":"tailor|digital","customer":"","oldName":"","newName":"","phone":"","address":"","item":"","unit":"","add":false,"newStage":"","amount":0,"qty":1,"width":0,"height":0,"fittingCharge":0,"discount":0,"paidAmount":0,"payMode":"Cash|UPI|Bank","deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
+    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|edit_order|delete_order|update_stage|rename_customer|update_customer|create_customer|edit_invoice|update_product_rate|save_measurement|prefill_bill|prefill_order|prefill_quote|add_expense|record_payment|resend_bill|switch_business|send_whatsapp|send_payment_reminder|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","invoiceNo":"","business":"tailor|digital","customer":"","oldName":"","newName":"","phone":"","address":"","item":"","unit":"","add":false,"garmentType":"blouse|sattai|chudidar|langa|coat","measurements":{},"newStage":"","amount":0,"qty":0,"width":0,"height":0,"fittingCharge":0,"discount":0,"paidAmount":0,"payMode":"Cash|UPI|Bank","deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|quotation|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
     'UNIVERSAL AUTONOMOUS AI AGENT: You can execute ANY shop edit or multi-step command (max 5 actions in "actions"): ' +
     '- Fix customer name spelling EVERYWHERE (customer profile + all orders + all bills): use "rename_customer" with oldName (current misspelled name from SHOP_DATA) and newName (correct spelling). ' +
     '- Edit ANY order (fix order customer name spelling, change item, change deliveryDate, mark urgent, edit notes, change stage): use "edit_order" with orderId from SHOP_DATA.activeOrders (if user says "this order" / "intha order" / "last order", pick the first/latest order in SHOP_DATA.activeOrders) and only the changed fields (newName, item, deliveryDate, newStage, urgent, amount, note). ' +
     '- Edit ANY bill/invoice (fix customer name spelling, phone, fittingCharge, discount, note): use "edit_invoice" with invoiceNo from SHOP_DATA.recentInvoices (or customer name). ' +
-    '- Update customer phone/address/name: use "update_customer". Add new customer: use "create_customer". Update product rate (e.g. "Flex Customer rate 18 maathu"): use "update_product_rate" with item & amount. Delete/cancel an order: use "delete_order". ' +
-    '- Create new order: use "create_order" directly when customer + item are clear. Record payment (Cash/UPI/Bank): use "record_payment". Resend WhatsApp bill: use "resend_bill". Prepare new bill: use "prefill_bill" (with width, height, fittingCharge, amount, paidAmount). Switch shop: use "switch_business" ("digital" or "tailor"). Update stage: use "update_stage" (Tailors: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). Share tracking link: "send_tracking_link". Remember preference: "save_memory". Shop open/close: "toggle_shop_status". Use "actions":[] for pure Q&A.\n\n' +
+    '- Update customer phone/address/name: use "update_customer". Add new customer: use "create_customer". Update product rate (e.g. "Flex Customer rate 18 maathu"): use "update_product_rate" with item & amount. Save Tailors garment measurements (e.g. "Priya blouse chest 36 waist 30 length 14.5 save pannu"): use "save_measurement" with customer, garmentType ("blouse"|"sattai"|"chudidar"|"langa"|"coat"), and measurements object (keys like chest, waist, length, shoulder, sleeve, neck_front, neck_back, hip). Delete/cancel an order: use "delete_order". ' +
+    '- Create new order: use "create_order" directly when customer + item are clear. Prepare Quotation/Estimate: use "prefill_quote" (customer, item, amount, qty, width, height, fittingCharge). Send polite payment due reminder with UPI link: use "send_payment_reminder" with customer (and optional amount). Record payment (Cash/UPI/Bank): use "record_payment". Resend WhatsApp bill: use "resend_bill". Prepare new bill: use "prefill_bill" (with width, height, fittingCharge, amount, paidAmount). Switch shop: use "switch_business" ("digital" or "tailor"). Update stage: use "update_stage" (Tailors: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). Share tracking link: "send_tracking_link". Remember preference: "save_memory". Shop open/close: "toggle_shop_status". Use "actions":[] for pure Q&A (including sales/profit/monthly summary questions).\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
 
   const cleanHistory = sanitizeAssistantHistory(history);
@@ -2168,6 +2194,7 @@ export async function callGeminiBackend({
         action: parsed.action,
         actions: parsed.actions || (parsed.action && parsed.action.type !== 'none' ? [parsed.action] : []),
         quickReplies: parsed.quickReplies,
+        structured: Boolean(parsed.structured),
         model,
       };
     } catch (err) {
@@ -2207,9 +2234,9 @@ export async function callGeminiVisionOrder({
   if (estBytes > MAX_VISION_IMAGE_BYTES) throw new Error('Image exceeds 2MB limit');
 
   const prompt =
-    'Read this tailoring or printing order slip / design note carefully. ' +
+    'Read this tailoring or printing order slip / bill / design note carefully. ' +
     'Extract only what is visibly written (never invent). ' +
-    'Return ONLY valid JSON: {"customerName":"","phone":"","item":"","quotedAmount":0,"deliveryDate":"YYYY-MM-DD","urgent":false,"notes":"","spokenSummary":""}. ' +
+    'Return ONLY valid JSON: {"customerName":"","phone":"","item":"","qty":1,"width":0,"height":0,"fittingCharge":0,"quotedAmount":0,"deliveryDate":"YYYY-MM-DD","urgent":false,"notes":"","spokenSummary":""}. ' +
     `Write spokenSummary in 1 short sentence in ${lang === 'en' ? 'English' : 'Tamil or Tanglish'}.`;
 
   const modelList = Array.isArray(models) && models.length ? models : DEFAULT_GEMINI_MODELS;
@@ -2222,6 +2249,12 @@ export async function callGeminiVisionOrder({
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), remaining) : null;
+    const genCfg = {
+      temperature: 0.1,
+      maxOutputTokens: 520,
+      responseMimeType: 'application/json',
+      ...(/^gemini-2\.5-/i.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+    };
     try {
       const resp = await fetchImpl(url, {
         method: 'POST',
@@ -2234,7 +2267,7 @@ export async function callGeminiVisionOrder({
               { inlineData: { mimeType: cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime, data: b64 } },
             ],
           }],
-          generationConfig: { temperature: 0.1, maxOutputTokens: 360, responseMimeType: 'application/json' },
+          generationConfig: genCfg,
         }),
         ...(controller ? { signal: controller.signal } : {}),
       });
@@ -2251,10 +2284,15 @@ export async function callGeminiVisionOrder({
       const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
       if (fenced && fenced[1]) cleaned = fenced[1].trim();
       const parsed = JSON.parse(cleaned);
+      const rawQty = Number(parsed?.qty);
       const draft = {
         customerName: String(parsed?.customerName || '').trim().slice(0, 60),
         phone: String(parsed?.phone || '').replace(/\D/g, '').slice(-10),
         item: String(parsed?.item || '').trim().slice(0, 80),
+        qty: Number.isFinite(rawQty) && rawQty > 0 ? Math.min(99999, Math.round(rawQty)) : 1,
+        width: Number.isFinite(Number(parsed?.width)) && Number(parsed?.width) > 0 ? Math.min(999, Number(parsed.width)) : 0,
+        height: Number.isFinite(Number(parsed?.height)) && Number(parsed?.height) > 0 ? Math.min(999, Number(parsed.height)) : 0,
+        fittingCharge: safeMoney(parsed?.fittingCharge),
         quotedAmount: safeMoney(parsed?.quotedAmount),
         deliveryDate: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed?.deliveryDate || '').trim()) ? String(parsed.deliveryDate).trim() : '',
         urgent: Boolean(parsed?.urgent),
@@ -3156,12 +3194,17 @@ export function createGatewayApp(opts = {}) {
 
   const smallJson = express.json({ limit: '256kb', verify: (req, _res, buf) => { req.rawBody = buf; } });
   const largeJson = express.json({ limit: '15mb' });
+  const visionJson = express.json({ limit: '4mb' });
   const urlencodedSmall = express.urlencoded({ extended: false, limit: '16kb' });
 
   app.use((req, res, next) => {
     if (
       req.method === 'POST' &&
-      (/^\/wa\/[^/]+\/send-file$/.test(req.path) || req.path === '/wa/_admin/import-sessions')
+      (
+        /^\/wa\/[^/]+\/send-file$/.test(req.path) ||
+        /^\/wa\/[^/]+\/assistant\/vision-order$/.test(req.path) ||
+        req.path === '/wa/_admin/import-sessions'
+      )
     ) {
       return next();
     }
@@ -3576,6 +3619,27 @@ export function createGatewayApp(opts = {}) {
     const role = aiCtx.role === 'staff' ? 'staff' : 'owner';
 
     // Prefer fresh live client context for rule-based fallback too; use cloud store when no client snapshot was sent
+    const mergedClientCustomers = (() => {
+      if (role !== 'owner') return [];
+      const byNm = new Map();
+      for (const c of (Array.isArray(aiCtx.customers) ? aiCtx.customers : [])) {
+        const k = normName(c?.name || '');
+        if (!k) continue;
+        const prev = byNm.get(k);
+        byNm.set(k, {
+          name: prev?.name || c.name,
+          phone: prev?.phone || c.phone || '',
+          balance: Math.max(safeMoney(c.balance), safeMoney(prev?.balance)),
+        });
+      }
+      for (const c of (Array.isArray(aiCtx.topPendingBalances) ? aiCtx.topPendingBalances : [])) {
+        const k = normName(c?.name || '');
+        if (!k) continue;
+        const prev = byNm.get(k);
+        byNm.set(k, { name: c.name, phone: prev?.phone || '', balance: Math.max(safeMoney(c.balance), safeMoney(prev?.balance)) });
+      }
+      return [...byNm.values()];
+    })();
     const replyData = aiCtx.dataSource === 'client'
       ? {
           orders: aiCtx.activeOrders.map(o => ({
@@ -3586,9 +3650,7 @@ export function createGatewayApp(opts = {}) {
             deliveryDate: o.delivery,
             balance: role === 'owner' ? safeMoney(o.balance) : 0,
           })),
-          customers: role === 'owner'
-            ? aiCtx.topPendingBalances.map(c => ({ name: c.name, balance: c.balance }))
-            : [],
+          customers: mergedClientCustomers,
           summary: {
             todaySales: role === 'owner' ? safeMoney(aiCtx.summary.todaySales) : 0,
             todayBills: role === 'owner' ? safeCount(aiCtx.summary.todayBills) : 0,
@@ -3645,6 +3707,11 @@ export function createGatewayApp(opts = {}) {
           if (aiActions.length) {
             actions = aiActions;
             action = aiActions[0];
+          } else if (aiRes.structured) {
+            // Gemini intentionally returned structured JSON with no action (pure Q&A / general knowledge):
+            // never leak stale local rule-fallback actions (e.g., send_whatsapp / open_page)!
+            actions = [];
+            action = { type: 'none' };
           }
           if (Array.isArray(aiRes.quickReplies) && aiRes.quickReplies.length) {
             quickReplies = aiRes.quickReplies;
@@ -3714,7 +3781,7 @@ export function createGatewayApp(opts = {}) {
   });
 
   // Vision Order Slip / Design Screenshot Scanner (stateless, zero server image retention)
-  app.post('/wa/:shopId/assistant/vision-order', requireAuth, assistantLimiter, async (req, res) => {
+  app.post('/wa/:shopId/assistant/vision-order', requireAuth, assistantLimiter, visionJson, async (req, res) => {
     if (!aiEnabled) {
       return res.status(503).json({ ok: false, error: 'Gemini AI not configured on server' });
     }
