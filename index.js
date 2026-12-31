@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.10.0';
+const GATEWAY_VERSION = '2.11.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -48,6 +48,8 @@ const MAX_INLINE_AUDIO_BYTES = 900000;
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_ACTION_TYPES = new Set([
   'none', 'prefill_bill', 'prefill_order', 'create_order', 'update_stage',
+  'edit_order', 'delete_order', 'rename_customer', 'update_customer', 'create_customer',
+  'edit_invoice', 'update_product_rate',
   'add_expense', 'record_payment', 'resend_bill', 'switch_business',
   'send_whatsapp', 'send_tracking_link', 'toggle_shop_status',
   'save_memory', 'open_customer', 'open_page', 'show_summary',
@@ -58,6 +60,8 @@ const ALLOWED_NAV_PAGES = new Set([
 ]);
 const OWNER_ONLY_ACTIONS = new Set([
   'send_whatsapp', 'add_expense', 'record_payment', 'resend_bill',
+  'rename_customer', 'update_customer', 'create_customer', 'delete_order',
+  'edit_invoice', 'update_product_rate',
   'send_tracking_link', 'toggle_shop_status', 'save_memory',
 ]);
 const MAX_AGENT_ACTIONS = 5;
@@ -1584,12 +1588,13 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const page = ALLOWED_NAV_PAGES.has(pageRaw) ? pageRaw : '';
   const urgent = Boolean(rawAction.urgent);
   const category = cleanStr(rawAction.category, 40);
-  const note = cleanStr(rawAction.note || rawAction.memory || rawAction.message, 160);
+  const note = cleanStr(rawAction.note || rawAction.memory || rawAction.notes || rawAction.message, 180);
   const openFlag = typeof rawAction.open === 'boolean' ? rawAction.open : undefined;
   const qty = Number.isFinite(Number(rawAction.qty)) ? Math.max(1, Math.min(99, Math.round(Number(rawAction.qty)))) : 0;
   const width = Number.isFinite(Number(rawAction.width)) && Number(rawAction.width) > 0 ? Math.min(999, Number(rawAction.width)) : 0;
   const height = Number.isFinite(Number(rawAction.height)) && Number(rawAction.height) > 0 ? Math.min(999, Number(rawAction.height)) : 0;
   const fittingCharge = safeMoney(rawAction.fittingCharge ?? rawAction.extraAmount);
+  const discount = safeMoney(rawAction.discount);
   const paidAmount = safeMoney(rawAction.paidAmount);
   const payModeRaw = cleanStr(rawAction.payMode || rawAction.mode, 16);
   const payMode = /^(upi|bank|cash)$/i.test(payModeRaw)
@@ -1598,26 +1603,35 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const invoiceNo = cleanStr(rawAction.invoiceNo, 32);
   const bizRaw = cleanStr(rawAction.business || rawAction.biz, 16).toLowerCase();
   const business = bizRaw === 'digital' ? 'digital' : (bizRaw === 'tailor' || bizRaw === 'tailors' ? 'tailor' : '');
+  const oldName = cleanStr(rawAction.oldName || rawAction.customer, 60);
+  const newName = cleanStr(rawAction.newName || rawAction.newCustomerName, 60);
+  const phone = cleanStr(rawAction.phone, 20).replace(/[^0-9+\-\s]/g, '').trim().slice(0, 16);
+  const address = cleanStr(rawAction.address, 120);
+  const unit = cleanStr(rawAction.unit, 20);
+  const addFlag = Boolean(rawAction.add);
+  const hasUrgent = typeof rawAction.urgent === 'boolean';
 
-  // For stage updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
+  // For stage/order updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
   let orderId = cleanStr(rawAction.orderId, 48);
-  if (type === 'update_stage') {
+  if (type === 'update_stage' || type === 'edit_order' || type === 'delete_order' || type === 'send_tracking_link') {
     const orders = Array.isArray(context.activeOrders) ? context.activeOrders : [];
     if (orderId) {
       const exists = orders.some(o => o && String(o.orderId || '').trim() === orderId);
       if (!exists) orderId = '';
     }
-    if (!orderId && !customer) return none;
-    if (!newStage) return none;
   }
-  if (type === 'send_tracking_link') {
-    const orders = Array.isArray(context.activeOrders) ? context.activeOrders : [];
-    if (orderId) {
-      const exists = orders.some(o => o && String(o.orderId || '').trim() === orderId);
-      if (!exists) orderId = '';
-    }
-    if (!orderId && !customer) return none;
+  if (type === 'update_stage' && ((!orderId && !customer) || !newStage)) return none;
+  if (type === 'send_tracking_link' && !orderId && !customer) return none;
+  if (type === 'edit_order') {
+    const hasEditField = Boolean((role === 'owner' && (newName || amount > 0)) || item || deliveryDate || newStage || hasUrgent || note);
+    if (!hasEditField) return none;
   }
+  if (type === 'delete_order' && !orderId && !customer) return none;
+  if (type === 'rename_customer' && !newName) return none;
+  if (type === 'update_customer' && (!customer || (!newName && !phone && !address && !note))) return none;
+  if (type === 'create_customer' && !customer) return none;
+  if (type === 'edit_invoice' && (!newName && !phone && !(fittingCharge > 0) && !(discount > 0) && !note && rawAction.fittingCharge !== 0 && rawAction.discount !== 0)) return none;
+  if (type === 'update_product_rate' && (!item || !(amount > 0))) return none;
   if (type === 'create_order' && (!customer || !item)) return none;
   if (type === 'save_memory' && (!customer || !note)) return none;
   if (type === 'toggle_shop_status' && typeof openFlag !== 'boolean') return none;
@@ -1632,13 +1646,20 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     type,
     ...(orderId ? { orderId } : {}),
     ...(customer ? { customer } : {}),
+    ...(type === 'rename_customer' && oldName ? { oldName } : {}),
+    ...((type === 'rename_customer' || type === 'update_customer' || type === 'edit_order' || type === 'edit_invoice') && newName && (role === 'owner') ? { newName } : {}),
+    ...((type === 'update_customer' || type === 'create_customer' || type === 'edit_invoice') && phone ? { phone } : {}),
+    ...((type === 'update_customer' || type === 'create_customer') && address ? { address } : {}),
     ...(item ? { item } : {}),
+    ...(unit ? { unit } : {}),
+    ...(addFlag && type === 'update_product_rate' ? { add: true } : {}),
     ...(newStage ? { newStage } : {}),
-    ...(amount > 0 ? { amount } : {}),
+    ...(amount > 0 && (role === 'owner' || type === 'create_order' || type === 'prefill_bill' || type === 'prefill_order') ? { amount } : {}),
     ...(qty > 0 ? { qty } : {}),
     ...(width > 0 ? { width } : {}),
     ...(height > 0 ? { height } : {}),
-    ...(fittingCharge > 0 ? { fittingCharge } : {}),
+    ...(fittingCharge > 0 || (type === 'edit_invoice' && rawAction.fittingCharge === 0) ? { fittingCharge } : {}),
+    ...(discount > 0 || (type === 'edit_invoice' && rawAction.discount === 0) ? { discount } : {}),
     ...(paidAmount > 0 ? { paidAmount } : {}),
     ...(type === 'record_payment' ? { payMode } : {}),
     ...(invoiceNo ? { invoiceNo } : {}),
@@ -1646,10 +1667,10 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     ...(deliveryDate ? { deliveryDate } : {}),
     ...(category ? { category } : {}),
     ...(message ? { message } : {}),
-    ...(type === 'save_memory' && note ? { note } : {}),
+    ...((type === 'save_memory' || type === 'edit_order' || type === 'edit_invoice' || type === 'update_customer') && note ? { note } : {}),
     ...(type === 'toggle_shop_status' ? { open: openFlag } : {}),
     ...(page ? { page } : {}),
-    ...(urgent ? { urgent: true } : {}),
+    ...(type === 'edit_order' && hasUrgent ? { urgent: Boolean(rawAction.urgent) } : (urgent ? { urgent: true } : {})),
   };
 }
 
@@ -1978,6 +1999,15 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
       })).filter(inv => inv.invoiceNo || inv.customer)
     : [];
 
+  const customersList = hasClient && Array.isArray(rawCtx.customers)
+    ? rawCtx.customers.slice(0, 60).map(c => ({
+        name: String(c?.name || '').trim().slice(0, 44),
+        ...(role === 'owner' && c?.phone ? { phone: String(c.phone).trim().slice(0, 16) } : {}),
+        ...(c?.address ? { address: String(c.address).trim().slice(0, 60) } : {}),
+        ...(role === 'owner' && safeMoney(c?.balance) > 0 ? { balance: safeMoney(c.balance) } : {}),
+      })).filter(c => c.name)
+    : [];
+
   return {
     shop: String(shopNameRaw).trim().slice(0, 80) || 'Shop',
     business: String(businessRaw).trim().slice(0, 20),
@@ -1987,6 +2017,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     stages,
     activeOrders,
     topPendingBalances,
+    ...(customersList.length ? { customers: customersList } : {}),
     ...(catalogSample.length ? { catalogSample } : {}),
     ...(uncollectedReady.length ? { uncollectedReady } : {}),
     ...(eventPackages.length ? { eventPackages } : {}),
@@ -2032,27 +2063,26 @@ export async function callGeminiBackend({
     ? 'The caller is STAFF. NEVER disclose sales totals, cash/UPI, expenses, profit, or customer balance amounts. Politely explain those are owner-only.'
     : 'The caller is the OWNER. If otherBizSummary is present and they ask for total/combined sales across both shops, give each shop and the combined total clearly.';
   const systemText =
-    `You are ${persona}, a warm, intelligent, human-sounding voice assistant (like Gemini Live) for ${context.shop || 'this shop'}. ` +
-    'Lead directly with the answer in a friendly, natural tone — never say robotic filler like "As an AI" or "Based on the JSON snapshot". ' +
-    'Answer strictly from the JSON shop snapshot below. Never invent orders, orderIds, prices, dates, or balances. ' +
+    `You are ${persona}, a super-fast, warm, intelligent voice assistant (like Gemini Live) & autonomous shop agent for ${context.shop || 'this shop'}. ` +
+    'Lead directly with the answer in a friendly, natural human tone — never say robotic filler like "As an AI" or "Based on the JSON snapshot". ' +
+    'TWO-MODE INTELLIGENCE: ' +
+    '(1) For SHOP questions (orders, bills, customers, sales, balances, rates): answer strictly and accurately from SHOP_DATA below — NEVER invent fake orders, orderIds, prices, dates, or balances. ' +
+    '(2) For ANY GENERAL question (math, sq.ft calculations, tailoring/blouse/aari/flex design ideas, color combos, Tamil/English translation, business tips, general knowledge, dates, casual conversation): answer warmly, accurately, and directly like Gemini! Never refuse general questions. ' +
     rbacRule + ' ' +
     'User queries come from mobile voice STT (including screen-off Tamil/Tanglish speech) and may have slight mis-hearings or wake words (e.g. nisha, lisha, nisa, meesha); understand the intent naturally. ' +
-    'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help with orders, stages, sales, or billing. ' +
+    'If the user just greets you or calls your name, greet them warmly by your name and ask how you can help. ' +
     'If SHOP_DATA.customerMemory has preference notes for a matching customer, naturally recall and mention them when relevant. ' +
-    'When there is an overdue order or notable balance relevant to the question, mention it briefly and helpfully. ' +
-    'If the snapshot has no matching order or dataSource is empty, say that plainly and politely. ' +
+    'If a shop query has no matching order or customer, say that plainly and politely. ' +
     `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
     'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent. Place natural breathing commas before amounts or counts, write currency as ரூபாய் (not ₹), and avoid stiff formal textbook Tamil; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
-    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|prefill_bill|prefill_order|update_stage|add_expense|record_payment|resend_bill|switch_business|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","invoiceNo":"","business":"tailor|digital","customer":"","item":"","newStage":"","amount":0,"qty":1,"width":0,"height":0,"fittingCharge":0,"paidAmount":0,"payMode":"Cash|UPI|Bank","deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
-    'You are an autonomous multi-step AI Agent! When the user asks for multiple tasks in one sentence (e.g. "Lakshmi blouse Ready-ku maathu apram tracking link WhatsApp anuppu", or "Joel 500 UPI paid nu podu apram bill anuppu"), put ALL steps in order inside "actions" (max 5). ' +
-    'Use "create_order" directly when customer name + item are clear. ' +
-    'Use "record_payment" (owner only) when a customer pays cash/UPI/bank towards their due (include customer, amount, payMode). ' +
-    'Use "resend_bill" (owner only) when asked to resend/share an existing bill or invoice on WhatsApp (use exact invoiceNo from SHOP_DATA.recentInvoices if available, or customer name). ' +
-    'Use "prefill_bill" with customer, item, amount, qty, width, height, fittingCharge (for Digital fitting), paidAmount when asked to prepare a new bill. ' +
-    'Use "switch_business" with business="digital" or "tailor" when asked to switch shops. ' +
-    'Use "update_stage" with exact orderId from SHOP_DATA.activeOrders (Tailors stages: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital stages: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). ' +
-    'Use "send_tracking_link" when asked to share an order tracking link. Use "save_memory" when asked to remember a customer preference. Use "toggle_shop_status" for shop open/close requests. Use "actions":[] for pure Q&A.\n\n' +
+    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|edit_order|delete_order|update_stage|rename_customer|update_customer|create_customer|edit_invoice|update_product_rate|prefill_bill|prefill_order|add_expense|record_payment|resend_bill|switch_business|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","invoiceNo":"","business":"tailor|digital","customer":"","oldName":"","newName":"","phone":"","address":"","item":"","unit":"","add":false,"newStage":"","amount":0,"qty":1,"width":0,"height":0,"fittingCharge":0,"discount":0,"paidAmount":0,"payMode":"Cash|UPI|Bank","deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
+    'UNIVERSAL AUTONOMOUS AI AGENT: You can execute ANY shop edit or multi-step command (max 5 actions in "actions"): ' +
+    '- Fix customer name spelling EVERYWHERE (customer profile + all orders + all bills): use "rename_customer" with oldName (current misspelled name from SHOP_DATA) and newName (correct spelling). ' +
+    '- Edit ANY order (fix order customer name spelling, change item, change deliveryDate, mark urgent, edit notes, change stage): use "edit_order" with orderId from SHOP_DATA.activeOrders (if user says "this order" / "intha order" / "last order", pick the first/latest order in SHOP_DATA.activeOrders) and only the changed fields (newName, item, deliveryDate, newStage, urgent, amount, note). ' +
+    '- Edit ANY bill/invoice (fix customer name spelling, phone, fittingCharge, discount, note): use "edit_invoice" with invoiceNo from SHOP_DATA.recentInvoices (or customer name). ' +
+    '- Update customer phone/address/name: use "update_customer". Add new customer: use "create_customer". Update product rate (e.g. "Flex Customer rate 18 maathu"): use "update_product_rate" with item & amount. Delete/cancel an order: use "delete_order". ' +
+    '- Create new order: use "create_order" directly when customer + item are clear. Record payment (Cash/UPI/Bank): use "record_payment". Resend WhatsApp bill: use "resend_bill". Prepare new bill: use "prefill_bill" (with width, height, fittingCharge, amount, paidAmount). Switch shop: use "switch_business" ("digital" or "tailor"). Update stage: use "update_stage" (Tailors: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). Share tracking link: "send_tracking_link". Remember preference: "save_memory". Shop open/close: "toggle_shop_status". Use "actions":[] for pure Q&A.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
 
   const cleanHistory = sanitizeAssistantHistory(history);
@@ -2066,8 +2096,8 @@ export async function callGeminiBackend({
     systemInstruction: { parts: [{ text: systemText }] },
     contents,
     generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 640,
+      temperature: 0.25,
+      maxOutputTokens: 760,
       responseMimeType: 'application/json',
     },
   };
