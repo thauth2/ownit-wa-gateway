@@ -33,7 +33,7 @@ try {
   }
 } catch {}
 
-const GATEWAY_VERSION = '2.9.0';
+const GATEWAY_VERSION = '2.10.0';
 const MAX_ASSISTANT_QUERY_LEN = 300;
 const MAX_ASSISTANT_ORDERS = 5;
 const MAX_BOT_CUSTOMERS = 500;
@@ -48,14 +48,18 @@ const MAX_INLINE_AUDIO_BYTES = 900000;
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_ACTION_TYPES = new Set([
   'none', 'prefill_bill', 'prefill_order', 'create_order', 'update_stage',
-  'add_expense', 'send_whatsapp', 'send_tracking_link', 'toggle_shop_status',
+  'add_expense', 'record_payment', 'resend_bill', 'switch_business',
+  'send_whatsapp', 'send_tracking_link', 'toggle_shop_status',
   'save_memory', 'open_customer', 'open_page', 'show_summary',
 ]);
 const ALLOWED_NAV_PAGES = new Set([
   'dashboard', 'sales', 'walkin', 'customers', 'orders', 'todaywork',
   'expenses', 'reports', 'products', 'settings', 'sizeguide',
 ]);
-const OWNER_ONLY_ACTIONS = new Set(['send_whatsapp', 'add_expense', 'send_tracking_link', 'toggle_shop_status', 'save_memory']);
+const OWNER_ONLY_ACTIONS = new Set([
+  'send_whatsapp', 'add_expense', 'record_payment', 'resend_bill',
+  'send_tracking_link', 'toggle_shop_status', 'save_memory',
+]);
 const MAX_AGENT_ACTIONS = 5;
 const MAX_TEXT_LEN = 16384;
 const MAX_CAPTION_LEN = 4096;
@@ -1583,6 +1587,17 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   const note = cleanStr(rawAction.note || rawAction.memory || rawAction.message, 160);
   const openFlag = typeof rawAction.open === 'boolean' ? rawAction.open : undefined;
   const qty = Number.isFinite(Number(rawAction.qty)) ? Math.max(1, Math.min(99, Math.round(Number(rawAction.qty)))) : 0;
+  const width = Number.isFinite(Number(rawAction.width)) && Number(rawAction.width) > 0 ? Math.min(999, Number(rawAction.width)) : 0;
+  const height = Number.isFinite(Number(rawAction.height)) && Number(rawAction.height) > 0 ? Math.min(999, Number(rawAction.height)) : 0;
+  const fittingCharge = safeMoney(rawAction.fittingCharge ?? rawAction.extraAmount);
+  const paidAmount = safeMoney(rawAction.paidAmount);
+  const payModeRaw = cleanStr(rawAction.payMode || rawAction.mode, 16);
+  const payMode = /^(upi|bank|cash)$/i.test(payModeRaw)
+    ? (payModeRaw.toUpperCase() === 'UPI' ? 'UPI' : (payModeRaw.toLowerCase() === 'bank' ? 'Bank' : 'Cash'))
+    : 'Cash';
+  const invoiceNo = cleanStr(rawAction.invoiceNo, 32);
+  const bizRaw = cleanStr(rawAction.business || rawAction.biz, 16).toLowerCase();
+  const business = bizRaw === 'digital' ? 'digital' : (bizRaw === 'tailor' || bizRaw === 'tailors' ? 'tailor' : '');
 
   // For stage updates, verify orderId (if given) exists in activeOrders to prevent hallucinated mutations
   let orderId = cleanStr(rawAction.orderId, 48);
@@ -1607,6 +1622,9 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
   if (type === 'save_memory' && (!customer || !note)) return none;
   if (type === 'toggle_shop_status' && typeof openFlag !== 'boolean') return none;
   if (type === 'add_expense' && !(amount > 0)) return none;
+  if (type === 'record_payment' && (!(amount > 0) || !customer)) return none;
+  if (type === 'resend_bill' && !customer && !invoiceNo) return none;
+  if (type === 'switch_business' && !business) return none;
   if (type === 'open_page' && !page) return none;
   if (type === 'open_customer' && !customer) return none;
 
@@ -1618,6 +1636,13 @@ export function sanitizeAssistantAction(rawAction, context = {}, role = 'owner')
     ...(newStage ? { newStage } : {}),
     ...(amount > 0 ? { amount } : {}),
     ...(qty > 0 ? { qty } : {}),
+    ...(width > 0 ? { width } : {}),
+    ...(height > 0 ? { height } : {}),
+    ...(fittingCharge > 0 ? { fittingCharge } : {}),
+    ...(paidAmount > 0 ? { paidAmount } : {}),
+    ...(type === 'record_payment' ? { payMode } : {}),
+    ...(invoiceNo ? { invoiceNo } : {}),
+    ...(business ? { business } : {}),
     ...(deliveryDate ? { deliveryDate } : {}),
     ...(category ? { category } : {}),
     ...(message ? { message } : {}),
@@ -1940,6 +1965,19 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     }
   }
 
+  const recentInvoices = (role === 'owner' && hasClient && Array.isArray(rawCtx.recentInvoices))
+    ? rawCtx.recentInvoices.slice(0, 12).map(inv => ({
+        invoiceNo: String(inv?.invoiceNo || '').trim().slice(0, 24),
+        customer: String(inv?.customer || 'Walk-in').trim().slice(0, 36),
+        total: safeMoney(inv?.total),
+        paid: safeMoney(inv?.paid),
+        due: safeMoney(inv?.due),
+        fittingCharge: safeMoney(inv?.fittingCharge),
+        date: String(inv?.date || '').trim().slice(0, 12),
+        itemsCount: safeCount(inv?.itemsCount),
+      })).filter(inv => inv.invoiceNo || inv.customer)
+    : [];
+
   return {
     shop: String(shopNameRaw).trim().slice(0, 80) || 'Shop',
     business: String(businessRaw).trim().slice(0, 20),
@@ -1952,6 +1990,7 @@ export function sanitizeAssistantContext(rawCtx, fallbackData = {}, cfg = {}) {
     ...(catalogSample.length ? { catalogSample } : {}),
     ...(uncollectedReady.length ? { uncollectedReady } : {}),
     ...(eventPackages.length ? { eventPackages } : {}),
+    ...(recentInvoices.length ? { recentInvoices } : {}),
     ...(customerMemory.length ? { customerMemory } : {}),
     ...(otherBizSummary ? { otherBizSummary } : {}),
     dataSource: useClient ? 'client' : (hasCloud ? 'cloud' : 'empty'),
@@ -2005,9 +2044,13 @@ export async function callGeminiBackend({
     `Write spokenText as 1 to 2 crisp, natural spoken sentences in ${langInstruction}, with NO markdown bullets, asterisks, underscores, or emojis. ` +
     'Also include ttsText: when the reply is Tamil or Tanglish, write ttsText in natural everyday spoken Tamil script (தமிழ்) mixed with familiar English shop words (like blouse, ready, cutting, stitching, order, delivery, balance) so Tamil neural Text-to-Speech pronounces it with a genuine native Tamil Nadu accent instead of an English accent. Place natural breathing commas before amounts or counts, write currency as ரூபாய் (not ₹), and avoid stiff formal textbook Tamil; otherwise set ttsText equal to spokenText. ' +
     'Return ONLY valid JSON with keys: ' +
-    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|prefill_bill|prefill_order|update_stage|add_expense|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","customer":"","item":"","newStage":"","amount":0,"qty":1,"deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
-    'You are an autonomous multi-step AI Agent! When the user asks for multiple tasks in one sentence (e.g. "Lakshmi blouse Ready-ku maathu apram tracking link WhatsApp anuppu", or "250 petrol selavu podu apram today sales sollu"), put ALL steps in order inside "actions" (max 5). ' +
-    'Use "create_order" directly when customer name + item are clear (no need to ask them to open a form). ' +
+    '{"spokenText":"...","ttsText":"...","actions":[{"type":"none|create_order|prefill_bill|prefill_order|update_stage|add_expense|record_payment|resend_bill|switch_business|send_whatsapp|send_tracking_link|toggle_shop_status|save_memory|open_customer|open_page|show_summary","orderId":"","invoiceNo":"","business":"tailor|digital","customer":"","item":"","newStage":"","amount":0,"qty":1,"width":0,"height":0,"fittingCharge":0,"paidAmount":0,"payMode":"Cash|UPI|Bank","deliveryDate":"YYYY-MM-DD","category":"","note":"","open":true,"message":"","page":"dashboard|sales|walkin|customers|orders|todaywork|expenses|reports|products|settings|sizeguide","urgent":false}],"quickReplies":["short chip 1","short chip 2"]}. ' +
+    'You are an autonomous multi-step AI Agent! When the user asks for multiple tasks in one sentence (e.g. "Lakshmi blouse Ready-ku maathu apram tracking link WhatsApp anuppu", or "Joel 500 UPI paid nu podu apram bill anuppu"), put ALL steps in order inside "actions" (max 5). ' +
+    'Use "create_order" directly when customer name + item are clear. ' +
+    'Use "record_payment" (owner only) when a customer pays cash/UPI/bank towards their due (include customer, amount, payMode). ' +
+    'Use "resend_bill" (owner only) when asked to resend/share an existing bill or invoice on WhatsApp (use exact invoiceNo from SHOP_DATA.recentInvoices if available, or customer name). ' +
+    'Use "prefill_bill" with customer, item, amount, qty, width, height, fittingCharge (for Digital fitting), paidAmount when asked to prepare a new bill. ' +
+    'Use "switch_business" with business="digital" or "tailor" when asked to switch shops. ' +
     'Use "update_stage" with exact orderId from SHOP_DATA.activeOrders (Tailors stages: Pending, Approved, Cutting, Stitching, Trial, Ready, Delivered; Digital stages: Pending, Approved, Designing, Proof, Printing, Ready, Delivered). ' +
     'Use "send_tracking_link" when asked to share an order tracking link. Use "save_memory" when asked to remember a customer preference. Use "toggle_shop_status" for shop open/close requests. Use "actions":[] for pure Q&A.\n\n' +
     `SHOP_DATA=${JSON.stringify(context)}`;
